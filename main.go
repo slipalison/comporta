@@ -191,6 +191,13 @@ func run(ctx context.Context) error {
 	}
 
 	reg := db.NewRegistry(st.Path)
+	// Entra ID uses the Azure public cloud, or AZURE_AUTHORITY_HOST (read by
+	// azidentity) for a sovereign cloud. Instance discovery asks
+	// login.microsoftonline.com about any other authority; private clouds
+	// and a local mock (the live tests) turn it off.
+	if env("ENTRA_DISABLE_INSTANCE_DISCOVERY", "") == "true" {
+		reg.SetEntraOptions(db.EntraOptions{DisableInstanceDiscovery: true})
+	}
 	defer reg.Close()
 
 	mcpServer := mcpsrv.New(st, reg, version, cfg.maxRowsCap)

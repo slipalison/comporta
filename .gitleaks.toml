@@ -8,3 +8,19 @@ useDefault = true
 description = "Example MCP token: the 16 characters 0-9a-f in order (the shortest the server accepts). Used in the README development command (since the original db-mcp commit) and in main_test.go. It authenticates nothing: the server only accepts the tokens its operator sets in the environment."
 targetRules = ["generic-api-key"]
 regexes = ['''^0123456789abcdef$''']
+
+[[allowlists]]
+description = "MCP token of the Entra live tests (main_entra_live_test.go): it only exists in the throwaway gateway the test starts against the local Entra mock."
+targetRules = ["generic-api-key"]
+regexes = ['''^live-entra-0123456789$''']
+
+[[allowlists]]
+description = "Not a key: the truncated, fake encrypted-key block that internal/web/web_test.go sends to check that Comporta refuses keys with a passphrase."
+targetRules = ["private-key"]
+# Matched by the fake body alone: a whole PEM block here would itself be flagged by Trivy.
+regexes = ['''\\nMIIBvTBXBgkqhkiG9w0BBQ0wSjApBgkqhkiG9w0BBQwwHAQI\\n''']
+
+[[allowlists]]
+description = "Not a key: the regular expressions in internal/web/static/app.js (pemProblem) that look for PEM headers in what the admin pastes."
+targetRules = ["private-key"]
+regexes = ['''^-----BEGIN ENCRYPTED PRIVATE KEY-----\|Proc-Type:''']

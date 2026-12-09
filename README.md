@@ -88,6 +88,7 @@ docker compose up -d
 - **Per-connection permissions.** Turn `INSERT`, `UPDATE`, `DELETE` and `DDL/Admin` on or off for each database; changes apply to the next AI call. `SELECT` is always allowed.
 - **An audit log of every call.** Which client, which connection, the command, its parameters, the result, rows and duration. Filter, open the details, export to CSV.
 - **Many databases at once**, each with its own connection pool.
+- **Microsoft Entra ID sign-in** for Azure SQL, PostgreSQL, MySQL and Redis, with a service principal instead of a password. See [Microsoft Entra ID](#microsoft-entra-id).
 - **A small, locked-down image.** About 13 MB compressed: a static Go binary on distroless, no shell.
 - **An admin UI in English and Portuguese**, accessible (WCAG 2.2 AA) and usable on a phone.
 
@@ -101,16 +102,20 @@ docker compose up -d
 
 | Database | Connection string | Also works with | Notes |
 |---|---|---|---|
-| PostgreSQL | `postgres://user:pass@host:5432/db?sslmode=require` | CockroachDB, YugabyteDB, TimescaleDB, Supabase, Neon, Aurora PostgreSQL, AlloyDB | reads in a `READ ONLY` transaction |
-| SQL Server | `sqlserver://user:pass@host:1433?database=db` | Azure SQL | reads in a transaction that is always rolled back |
-| MySQL / MariaDB | `mysql://user:pass@host:3306/db` | TiDB, PlanetScale, Aurora MySQL | reads in a `READ ONLY` transaction |
+| PostgreSQL | `postgres://user:pass@host:5432/db?sslmode=require` | CockroachDB, YugabyteDB, TimescaleDB, Supabase, Neon, Aurora PostgreSQL, AlloyDB | reads in a `READ ONLY` transaction; Entra ID sign-in (Azure) |
+| SQL Server | `sqlserver://user:pass@host:1433?database=db` | Azure SQL | reads in a transaction that is always rolled back; Entra ID sign-in |
+| MySQL / MariaDB | `mysql://user:pass@host:3306/db` | TiDB, PlanetScale, Aurora MySQL | reads in a `READ ONLY` transaction; Entra ID sign-in (Azure) |
 | Oracle Database | `oracle://user:pass@host:1521/service_name` | Oracle Autonomous Database | reads in a `SET TRANSACTION READ ONLY` transaction; tested with Oracle 23ai Free |
 | SQLite | `/data/files/app.db` | | the file must be inside the container (mount it) |
 | ClickHouse | `clickhouse://user:pass@host:9000/db` | ClickHouse Cloud | no transactions: reads run with `readonly=1`, and `dry_run` is not available |
 | MongoDB | `mongodb://user:pass@host:27017/db?authSource=admin` | MongoDB Atlas | structured operations, Extended JSON |
-| Redis / Valkey | `redis://user:pass@host:6379/0` (`rediss://` for TLS) | Valkey, KeyDB, Dragonfly, ElastiCache, Upstash | one command per call; see below |
+| Redis / Valkey | `redis://user:pass@host:6379/0` (`rediss://` for TLS) | Valkey, KeyDB, Dragonfly, ElastiCache, Upstash | one command per call; see below; Entra ID sign-in (Azure) |
 
 Every driver is pure Go, which keeps the image small and free of native libraries. That is also why some databases are not here yet: Snowflake and BigQuery would bring SDKs larger than the rest of the image, and IBM Db2 and DuckDB need C libraries. [Open an issue](https://github.com/slipalison/comporta/issues) if you need one of them.
+
+### Microsoft Entra ID
+
+PostgreSQL, SQL Server, MySQL and Redis on Azure can sign in with a **Microsoft Entra ID service principal** (an app registration with a client secret or a certificate) instead of a password. Choose *Microsoft Entra ID (service principal)* in the connection form and type the tenant ID, the client ID and the secret. Comporta gets short-lived tokens, renews them, and requires TLS with the server's certificate verified. The secret is encrypted like the connection strings and is never shown again. Setup for each database, troubleshooting and sovereign clouds: [docs/ENTRA.md](docs/ENTRA.md).
 
 ## Connecting AI clients
 
@@ -136,6 +141,7 @@ All settings are environment variables.
 | `COMPORTA_SECRET_KEY` | random key in `/data/secret.key` | Passphrase that encrypts the stored connection strings (AES-256-GCM, key derived with Argon2id). Changing it later makes the stored connection strings unreadable, and the server refuses to start. |
 | `COMPORTA_LOG_RETENTION_DAYS` | `30` | Audit records older than this are deleted every hour. |
 | `COMPORTA_MAX_ROWS_CAP` | `1000` | Maximum rows any query may return; each connection sets its own limit below this. |
+| `COMPORTA_ENTRA_DISABLE_INSTANCE_DISCOVERY` | unset | `true` skips the Entra ID metadata lookup for private clouds. Sovereign clouds use `AZURE_AUTHORITY_HOST`; see [docs/ENTRA.md](docs/ENTRA.md). |
 | `COMPORTA_PORT` | `7843` | Host port, always on `127.0.0.1` (Docker Compose only). |
 
 Keep `comporta.env` (or `.env`) out of the folders your AI agents can read: anyone with the admin password can change the permissions.

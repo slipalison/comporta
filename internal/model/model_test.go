@@ -26,3 +26,16 @@ func TestDBTypes(t *testing.T) {
 		t.Fatal("IsSQL / Info")
 	}
 }
+
+func TestSupportsEntra(t *testing.T) {
+	for _, typ := range []DBType{Postgres, MySQL, SQLServer, Redis} {
+		if !typ.SupportsEntra() || typ.Info().EntraDSNExample == "" {
+			t.Errorf("%s should support Entra ID with an example", typ)
+		}
+	}
+	for _, typ := range []DBType{SQLite, Oracle, ClickHouse, MongoDB, "db2"} {
+		if typ.SupportsEntra() || typ.Info().EntraDSNExample != "" {
+			t.Errorf("%s should not support Entra ID", typ)
+		}
+	}
+}

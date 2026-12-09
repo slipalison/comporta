@@ -142,9 +142,29 @@ func writeErr(w http.ResponseWriter, status int, err error) {
 	writeJSON(w, status, body)
 }
 
+// connView is a connection as the API shows it: the DSN masked and the
+// Entra ID secret replaced by whether there is one.
 type connView struct {
 	model.Connection
-	DSNMasked string `json:"dsn_masked"`
+	Entra     *entraView `json:"entra,omitempty"` // shadows Connection.Entra
+	DSNMasked string     `json:"dsn_masked"`
+}
+
+type entraView struct {
+	TenantID   string `json:"tenant_id"`
+	ClientID   string `json:"client_id"`
+	Credential string `json:"credential"`
+	Username   string `json:"username"`
+	HasSecret  bool   `json:"has_secret"`
+}
+
+func view(c model.Connection) connView {
+	v := connView{Connection: c, DSNMasked: db.MaskDSN(c.DSN)}
+	if e := c.Entra; e != nil {
+		v.Entra = &entraView{TenantID: e.TenantID, ClientID: e.ClientID, Credential: e.Credential,
+			Username: e.Username, HasSecret: e.Secret != ""}
+	}
+	return v
 }
 
 func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
@@ -155,7 +175,7 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]connView, len(conns))
 	for i, c := range conns {
-		out[i] = connView{c, db.MaskDSN(c.DSN)}
+		out[i] = view(c)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -173,11 +193,36 @@ type connInput struct {
 	AllowDDL    bool   `json:"allow_ddl"`
 	MaxRows     int    `json:"max_rows"`
 	TimeoutSec  int    `json:"timeout_sec"`
+	// Auth is "" (credentials in the DSN) or "entra". A body without the key
+	// (an older client) keeps the connection's current sign-in.
+	Auth  *string     `json:"auth"`
+	Entra *entraInput `json:"entra"`
+}
+
+// entraInput is the service principal as the form sends it. A blank Secret
+// keeps the saved one, if the connection already used the same credential.
+type entraInput struct {
+	TenantID   string `json:"tenant_id"`
+	ClientID   string `json:"client_id"`
+	Credential string `json:"credential"`
+	Secret     string `json:"secret"`
+	Username   string `json:"username"`
 }
 
 var (
 	nameRe    = regexp.MustCompile(`^[a-z][a-z0-9_]{1,62}$`)
 	nameSepRe = regexp.MustCompile(`[\s.-]+`)
+	guidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	domainRe  = regexp.MustCompile(`^(?i)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
+)
+
+// Form fields the validation errors point at (fieldError.Field), as the UI
+// names them (FIELDS in static/app.js).
+const (
+	fieldAuth          = "auth"
+	fieldDSN           = "dsn"
+	fieldEntraSecret   = "entra.secret"
+	fieldEntraUsername = "entra.username"
 )
 
 // fieldError is a validation error the UI shows next to one form field.
@@ -198,6 +243,7 @@ func NormalizeName(s string) string {
 
 // apply validates the input onto c. An empty DSN keeps the current one.
 func (s *Server) apply(in connInput, c *model.Connection) error {
+	saved := *c
 	in.Name = NormalizeName(in.Name)
 	if !nameRe.MatchString(in.Name) {
 		return &fieldError{Field: "name", Code: "name_invalid",
@@ -212,7 +258,7 @@ func (s *Server) apply(in connInput, c *model.Connection) error {
 		c.DSN = in.DSN
 	}
 	if c.DSN == "" {
-		return &fieldError{Field: "dsn", Code: "dsn_required", Msg: "enter the connection string, e.g. " + t.Info().DSNExample,
+		return &fieldError{Field: fieldDSN, Code: "dsn_required", Msg: "enter the connection string, e.g. " + t.Info().DSNExample,
 			Params: map[string]string{"example": t.Info().DSNExample}}
 	}
 	if in.MaxRows <= 0 {
@@ -228,14 +274,145 @@ func (s *Server) apply(in connInput, c *model.Connection) error {
 	if in.TimeoutSec > 600 {
 		return &fieldError{Field: "timeout_sec", Code: "timeout_max", Msg: "the maximum timeout is 600 seconds"}
 	}
+	if err := applyAuth(in.Auth, in.Entra, t, saved, c); err != nil {
+		return err
+	}
 	c.Name, c.Type, c.Description, c.Database = in.Name, t, strings.TrimSpace(in.Description), strings.TrimSpace(in.Database)
 	c.Enabled, c.AllowInsert, c.AllowUpdate, c.AllowDelete, c.AllowDDL = in.Enabled, in.AllowInsert, in.AllowUpdate, in.AllowDelete, in.AllowDDL
 	c.MaxRows, c.TimeoutSec = in.MaxRows, in.TimeoutSec
-	if err := s.reg.Validate(*c); err != nil {
-		return &fieldError{Field: "dsn", Code: "dsn_invalid", Msg: fmt.Sprintf("invalid connection string for %s: %v", t.Info().Label, err),
-			Params: map[string]string{"type": t.Info().Label, "detail": err.Error()}}
+	return s.validateDSN(*c)
+}
+
+// validateDSN checks the connection string for its type and sign-in.
+func (s *Server) validateDSN(c model.Connection) error {
+	err := s.reg.Validate(c)
+	if err == nil {
+		return nil
+	}
+	info := c.Type.Info()
+	example := map[string]string{"example": info.EntraDSNExample}
+	switch {
+	case errors.Is(err, db.ErrEntraDSNPassword):
+		return &fieldError{Field: fieldDSN, Code: "entra_dsn_password", Params: example,
+			Msg: "with Entra ID leave the user and password out of the connection string (the token is the password), e.g. " + info.EntraDSNExample}
+	case errors.Is(err, db.ErrEntraTLS):
+		return &fieldError{Field: fieldDSN, Code: "entra_tls", Params: example,
+			Msg: err.Error() + "; e.g. " + info.EntraDSNExample}
+	case errors.Is(err, db.ErrEntraUsername):
+		msg := "enter the database user created for the service principal"
+		if c.Type == model.Redis {
+			msg = "enter the Object ID of the service principal (Enterprise applications in the Entra admin center)"
+		}
+		return &fieldError{Field: fieldEntraUsername, Code: "entra_username_required", Msg: msg}
+	case errors.Is(err, db.ErrEntraObjectID):
+		return &fieldError{Field: fieldEntraUsername, Code: "entra_object_id",
+			Msg: "on Redis the user is the Object ID of the service principal: a GUID"}
+	case errors.Is(err, db.ErrEntraCertificate):
+		return &fieldError{Field: fieldEntraSecret, Code: "entra_certificate", Msg: err.Error()}
+	case errors.Is(err, db.ErrEntraUnsupported):
+		return &fieldError{Field: fieldAuth, Code: "entra_unsupported", Msg: fmt.Sprintf("%s does not support Entra ID sign-in", info.Label),
+			Params: map[string]string{"type": info.Label}}
+	}
+	return &fieldError{Field: fieldDSN, Code: "dsn_invalid", Msg: fmt.Sprintf("invalid connection string for %s: %v", info.Label, err),
+		Params: map[string]string{"type": info.Label, "detail": err.Error()}}
+}
+
+// applyAuth validates the sign-in method onto c, of type t. saved is the
+// connection as stored (empty for a new one) and c starts as a copy of it,
+// with the new connection string: a nil auth keeps its sign-in, and a blank
+// secret keeps its secret when the credential kind is the same. Either way
+// the saved secret stays with the server it was saved for: with another type
+// or other hosts in the connection string it must be entered again, or an
+// admin could have Comporta hand the service principal's token to any host.
+func applyAuth(auth *string, in *entraInput, t model.DBType, saved model.Connection, c *model.Connection) error {
+	if auth == nil {
+		if c.Auth == model.AuthEntra && !db.SameEntraServer(saved.Type, saved.DSN, t, c.DSN) {
+			return errSecretAgain()
+		}
+		return nil
+	}
+	switch model.AuthMethod(strings.TrimSpace(*auth)) {
+	case model.AuthPassword:
+		c.Auth, c.Entra = model.AuthPassword, nil
+		return nil
+	case model.AuthEntra:
+	default:
+		return &fieldError{Field: fieldAuth, Code: "entra_unsupported", Msg: fmt.Sprintf("unknown sign-in method %q: use \"\" (in the connection string) or \"entra\"", *auth),
+			Params: map[string]string{"type": t.Info().Label}}
+	}
+	if !t.SupportsEntra() {
+		return &fieldError{Field: fieldAuth, Code: "entra_unsupported", Msg: fmt.Sprintf("%s does not support Entra ID sign-in", t.Info().Label),
+			Params: map[string]string{"type": t.Info().Label}}
+	}
+	e, err := entraFromInput(in)
+	if err != nil {
+		return err
+	}
+	if err := entraSecret(e, t, saved, c.DSN); err != nil {
+		return err
+	}
+	if t == model.SQLServer {
+		e.Username = "" // the identity comes from the token
+	}
+	// The user is checked for the type by validateDSN (db.validateEntra),
+	// also when the sign-in is kept.
+	c.Auth, c.Entra = model.AuthEntra, e
+	return nil
+}
+
+// entraFromInput trims the service principal the form sent and checks its
+// IDs and credential kind.
+func entraFromInput(in *entraInput) (*model.Entra, error) {
+	if in == nil {
+		in = &entraInput{}
+	}
+	e := &model.Entra{
+		TenantID:   strings.TrimSpace(in.TenantID),
+		ClientID:   strings.TrimSpace(in.ClientID),
+		Credential: strings.TrimSpace(in.Credential),
+		Secret:     strings.TrimSpace(in.Secret),
+		Username:   strings.TrimSpace(in.Username),
+	}
+	switch {
+	case !guidRe.MatchString(e.TenantID) && !domainRe.MatchString(e.TenantID):
+		return nil, &fieldError{Field: "entra.tenant_id", Code: "entra_tenant",
+			Msg: "enter the tenant ID (a GUID) or the tenant domain, e.g. contoso.onmicrosoft.com"}
+	case !guidRe.MatchString(e.ClientID):
+		return nil, &fieldError{Field: "entra.client_id", Code: "entra_client_id",
+			Msg: "enter the application (client) ID of the app registration: a GUID"}
+	case e.Credential != model.EntraSecret && e.Credential != model.EntraCertificate:
+		return nil, &fieldError{Field: "entra.credential", Code: "entra_credential",
+			Msg: `choose how the app authenticates: "secret" or "certificate"`}
+	}
+	return e, nil
+}
+
+// entraSecret fills a blank secret with the saved one, when the saved
+// connection used the same credential kind on the same server (of type t,
+// at dsn), and checks a certificate.
+func entraSecret(e *model.Entra, t model.DBType, saved model.Connection, dsn string) error {
+	if e.Secret == "" {
+		old := saved.Entra
+		if saved.Auth != model.AuthEntra || old == nil || old.Credential != e.Credential || old.Secret == "" {
+			return &fieldError{Field: fieldEntraSecret, Code: "entra_secret_required",
+				Msg: "enter the client secret, or the certificate PEM with its private key"}
+		}
+		if !db.SameEntraServer(saved.Type, saved.DSN, t, dsn) {
+			return errSecretAgain()
+		}
+		e.Secret = old.Secret
+	}
+	if e.Credential == model.EntraCertificate {
+		if err := db.CheckEntraCertificate(e.Secret); err != nil {
+			return &fieldError{Field: fieldEntraSecret, Code: "entra_certificate", Msg: err.Error()}
+		}
 	}
 	return nil
+}
+
+func errSecretAgain() error {
+	return &fieldError{Field: fieldEntraSecret, Code: "entra_secret_required",
+		Msg: "the connection now goes to another server: enter the client secret, or the certificate PEM, again"}
 }
 
 func decodeInput(w http.ResponseWriter, r *http.Request) (connInput, error) {
@@ -280,10 +457,13 @@ func (s *Server) createConnection(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, conflictErr(err))
 		return
 	}
-	s.adminAudit(r, "connection.create", c, fmt.Sprintf("created %s connection; enabled=%t; allowed: %s",
-		c.Type, c.Enabled, joinOps(c.AllowedOps())))
+	detail := fmt.Sprintf("created %s connection; enabled=%t; allowed: %s", c.Type, c.Enabled, joinOps(c.AllowedOps()))
+	if c.Auth == model.AuthEntra && c.Entra != nil {
+		detail += fmt.Sprintf("; auth: entra (%s, tenant %s, client %s)", c.Entra.Credential, c.Entra.TenantID, c.Entra.ClientID)
+	}
+	s.adminAudit(r, "connection.create", c, detail)
 	s.changed()
-	writeJSON(w, http.StatusCreated, connView{c, db.MaskDSN(c.DSN)})
+	writeJSON(w, http.StatusCreated, view(c))
 }
 
 func (s *Server) updateConnection(w http.ResponseWriter, r *http.Request) {
@@ -316,7 +496,7 @@ func (s *Server) updateConnection(w http.ResponseWriter, r *http.Request) {
 		s.adminAudit(r, "connection.update", c, d)
 	}
 	s.changed()
-	writeJSON(w, http.StatusOK, connView{c, db.MaskDSN(c.DSN)})
+	writeJSON(w, http.StatusOK, view(c))
 }
 
 func (s *Server) deleteConnection(w http.ResponseWriter, r *http.Request) {
@@ -378,41 +558,111 @@ func diff(a, b model.Connection) string {
 	if a.DSN != b.DSN {
 		ch = append(ch, "dsn: changed")
 	}
+	add("auth", authLabel(a.Auth), authLabel(b.Auth))
+	var ea, eb model.Entra
+	if a.Entra != nil {
+		ea = *a.Entra
+	}
+	if b.Entra != nil {
+		eb = *b.Entra
+	}
+	add("entra.tenant_id", ea.TenantID, eb.TenantID)
+	add("entra.client_id", ea.ClientID, eb.ClientID)
+	add("entra.credential", ea.Credential, eb.Credential)
+	add(fieldEntraUsername, ea.Username, eb.Username)
+	if ea.Secret != eb.Secret {
+		if eb.Secret == "" {
+			ch = append(ch, "entra.secret: removed")
+		} else {
+			ch = append(ch, "entra.secret: replaced")
+		}
+	}
 	return strings.Join(ch, "; ")
+}
+
+func authLabel(a model.AuthMethod) string {
+	if a == model.AuthPassword {
+		return "password"
+	}
+	return string(a)
 }
 
 func (s *Server) testConnection(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		ID       int64  `json:"id"`
-		Type     string `json:"type"`
-		DSN      string `json:"dsn"`
-		Database string `json:"database"`
+		ID       int64       `json:"id"`
+		Type     string      `json:"type"`
+		DSN      string      `json:"dsn"`
+		Database string      `json:"database"`
+		Auth     *string     `json:"auth"`
+		Entra    *entraInput `json:"entra"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	c := model.Connection{Type: model.DBType(in.Type), DSN: strings.TrimSpace(in.DSN), Database: in.Database}
-	if c.DSN == "" && in.ID > 0 {
+	// With an id, what the form leaves blank comes from the saved
+	// connection: the DSN, the Entra ID secret, and the sign-in itself when
+	// the body has no auth.
+	var saved, c model.Connection
+	if in.ID > 0 {
 		old, err := s.store.GetConnection(r.Context(), in.ID)
 		if err != nil {
 			writeErr(w, http.StatusNotFound, err)
 			return
 		}
-		c.DSN = old.DSN
+		saved = old
+		c = model.Connection{DSN: old.DSN, Auth: old.Auth, Entra: old.Entra}
+	}
+	c.Type, c.Database = model.DBType(in.Type), in.Database
+	if dsn := strings.TrimSpace(in.DSN); dsn != "" {
+		c.DSN = dsn
 	}
 	if !c.Type.Valid() {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("unknown database type %q", in.Type))
 		return
 	}
+	err := applyAuth(in.Auth, in.Entra, c.Type, saved, &c)
+	if err == nil && c.Auth == model.AuthEntra {
+		err = s.validateDSN(c)
+	}
+	if err != nil {
+		testFailed(w, err)
+		return
+	}
+	// The saved secret signs in: the audit log says who used it, and where.
+	savedSecret := in.ID > 0 && c.Auth == model.AuthEntra &&
+		(in.Auth == nil || in.Entra == nil || strings.TrimSpace(in.Entra.Secret) == "")
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	start := time.Now()
-	if err := s.reg.Test(ctx, c); err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+	err = s.reg.Test(ctx, c)
+	if savedSecret {
+		result := "ok"
+		if err != nil {
+			result = "failed: " + err.Error()
+		}
+		s.adminAudit(r, "connection.test_saved_entra_secret", saved, fmt.Sprintf("tested %s with the saved Entra ID %s (tenant %s, client %s) at %s: %s",
+			c.Type, c.Entra.Credential, c.Entra.TenantID, c.Entra.ClientID, db.MaskDSN(c.DSN), result))
+	}
+	if err != nil {
+		testFailed(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ms": time.Since(start).Milliseconds()})
+}
+
+// testFailed answers a connection test that failed. A validation error
+// also carries field, code and params, like apiError.
+func testFailed(w http.ResponseWriter, err error) {
+	body := map[string]any{"ok": false, "error": err.Error()}
+	var fe *fieldError
+	if errors.As(err, &fe) {
+		body["field"], body["code"] = fe.Field, fe.Code
+		if fe.Params != nil {
+			body["params"] = fe.Params
+		}
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 func auditFilter(r *http.Request, defLimit, maxLimit int) store.AuditFilter {

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/slipalison/comporta/internal/model"
 )
 
 func plainCipher(t *testing.T) *Cipher {
@@ -131,4 +133,31 @@ func TestMigrateFailures(t *testing.T) {
 	_ = db.Close()
 	_, err = migrate(ctx, db, path)
 	failIf(t, err == nil, "a closed database must fail")
+}
+
+// A volume at schema version 2 with a connection: migration 3 adds the Entra
+// ID columns, and the existing connection keeps signing in with its DSN.
+func TestMigrateFromV2KeepsConnections(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "comporta.db")
+	raw, err := sql.Open("sqlite", path)
+	failIf(t, err != nil, "%v", err)
+	for i, m := range migrations[:2] {
+		failIf(t, apply(ctx, raw, i+1, m) != nil, "migration %d", i+1)
+	}
+	c := plainCipher(t)
+	enc, _ := c.Encrypt("postgres://u:p@h/db")
+	_, err = raw.ExecContext(ctx, `INSERT INTO connections (name, type, dsn_enc, created_at, updated_at) VALUES ('old', 'postgres', ?, 1, 1)`, enc)
+	failIf(t, err != nil, "%v", err)
+	_ = raw.Close()
+
+	st, err := Open(path, c)
+	failIf(t, err != nil, "%v", err)
+	defer func() { _ = st.Close() }()
+	m := st.Migration
+	failIf(t, m.From != 2 || m.To != SchemaVersion || SchemaVersion < 3 || m.Backup != path+".v2.bak", "migration: %+v", m)
+	conns, err := st.ListConnections(ctx)
+	failIf(t, err != nil || len(conns) != 1, "%+v %v", conns, err)
+	got := conns[0]
+	failIf(t, got.DSN != "postgres://u:p@h/db" || got.Auth != model.AuthPassword || got.Entra != nil, "after migration: %+v", got)
 }

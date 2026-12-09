@@ -4,6 +4,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -60,10 +61,21 @@ func Open(path string, c *Cipher) (*Store, error) {
 	return s, nil
 }
 
-// outdatedSecrets returns the sealed connection strings, by id, that were
-// not written in the current format.
-func (s *Store) outdatedSecrets(ctx context.Context) (map[int64]string, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT id, dsn_enc FROM connections")
+// sealedColumn is a connection column encrypted with the cipher, with its
+// two queries written out in full: no SQL is ever assembled from strings.
+type sealedColumn struct {
+	selectAll, update string
+}
+
+var sealedColumns = []sealedColumn{
+	{"SELECT id, dsn_enc FROM connections", "UPDATE connections SET dsn_enc = ? WHERE id = ?"},
+	{"SELECT id, entra_enc FROM connections", "UPDATE connections SET entra_enc = ? WHERE id = ?"},
+}
+
+// outdatedSecrets returns the sealed values of column, by id, that were not
+// written in the current format. Empty values (no Entra ID) are skipped.
+func (s *Store) outdatedSecrets(ctx context.Context, column sealedColumn) (map[int64]string, error) {
+	rows, err := s.db.QueryContext(ctx, column.selectAll)
 	if err != nil {
 		return nil, err
 	}
@@ -75,31 +87,33 @@ func (s *Store) outdatedSecrets(ctx context.Context) (map[int64]string, error) {
 		if err := rows.Scan(&id, &enc); err != nil {
 			return nil, err
 		}
-		if s.cipher.Outdated(enc) {
+		if enc != "" && s.cipher.Outdated(enc) {
 			old[id] = enc
 		}
 	}
 	return old, rows.Err()
 }
 
-// reencrypt seals again, with the current key and format, every connection
-// string written by an older version.
+// reencrypt seals again, with the current key and format, every secret
+// written by an older version.
 func (s *Store) reencrypt(ctx context.Context) error {
-	old, err := s.outdatedSecrets(ctx)
-	if err != nil {
-		return err
-	}
-	for id, enc := range old {
-		plain, err := s.cipher.Decrypt(enc)
+	for _, column := range sealedColumns {
+		old, err := s.outdatedSecrets(ctx, column)
 		if err != nil {
 			return err
 		}
-		fresh, err := s.cipher.Encrypt(plain)
-		if err != nil {
-			return err
-		}
-		if _, err := s.db.ExecContext(ctx, "UPDATE connections SET dsn_enc = ? WHERE id = ?", fresh, id); err != nil {
-			return err
+		for id, enc := range old {
+			plain, err := s.cipher.Decrypt(enc)
+			if err != nil {
+				return err
+			}
+			fresh, err := s.cipher.Encrypt(plain)
+			if err != nil {
+				return err
+			}
+			if _, err := s.db.ExecContext(ctx, column.update, fresh, id); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -107,21 +121,72 @@ func (s *Store) reencrypt(ctx context.Context) error {
 
 func (s *Store) Close() error { return s.db.Close() }
 
-const connColumns = `id, name, type, description, dsn_enc, db_name, enabled, allow_insert, allow_update,
-	allow_delete, allow_ddl, max_rows, timeout_sec, created_at, updated_at`
+const connColumns = `id, name, type, description, dsn_enc, auth, entra_enc, db_name, enabled, allow_insert,
+	allow_update, allow_delete, allow_ddl, max_rows, timeout_sec, created_at, updated_at`
 
 func (s *Store) scanConnection(row interface{ Scan(...any) error }) (model.Connection, error) {
 	var c model.Connection
-	var dsnEnc string
+	var dsnEnc, entraEnc string
 	var created, updated int64
-	err := row.Scan(&c.ID, &c.Name, &c.Type, &c.Description, &dsnEnc, &c.Database, &c.Enabled,
+	err := row.Scan(&c.ID, &c.Name, &c.Type, &c.Description, &dsnEnc, &c.Auth, &entraEnc, &c.Database, &c.Enabled,
 		&c.AllowInsert, &c.AllowUpdate, &c.AllowDelete, &c.AllowDDL, &c.MaxRows, &c.TimeoutSec, &created, &updated)
 	if err != nil {
 		return c, err
 	}
 	c.CreatedAt, c.UpdatedAt = time.UnixMilli(created), time.UnixMilli(updated)
-	c.DSN, err = s.cipher.Decrypt(dsnEnc)
+	if c.DSN, err = s.cipher.Decrypt(dsnEnc); err != nil {
+		return c, err
+	}
+	c.Entra, err = s.openEntra(entraEnc)
 	return c, err
+}
+
+// sealEntra encrypts the whole service principal, secret included, as JSON;
+// a connection without one stores ”.
+func (s *Store) sealEntra(e *model.Entra) (string, error) {
+	if e == nil {
+		return "", nil
+	}
+	// model.Entra hides Secret from JSON, so it is stored through its own type.
+	b, err := json.Marshal(sealedEntra{e.TenantID, e.ClientID, e.Credential, e.Secret, e.Username}) // #nosec G117 -- encrypted right below
+	if err != nil {
+		return "", err
+	}
+	return s.cipher.Encrypt(string(b))
+}
+
+func (s *Store) openEntra(enc string) (*model.Entra, error) {
+	if enc == "" {
+		return nil, nil
+	}
+	plain, err := s.cipher.Decrypt(enc)
+	if err != nil {
+		return nil, err
+	}
+	var se sealedEntra
+	if err := json.Unmarshal([]byte(plain), &se); err != nil {
+		return nil, fmt.Errorf("reading the Entra ID settings: %w", err)
+	}
+	return &model.Entra{TenantID: se.TenantID, ClientID: se.ClientID, Credential: se.Credential,
+		Secret: se.Secret, Username: se.Username}, nil
+}
+
+// sealedEntra is the stored form of model.Entra.
+type sealedEntra struct {
+	TenantID   string `json:"tenant_id"`
+	ClientID   string `json:"client_id"`
+	Credential string `json:"credential"`
+	Secret     string `json:"secret"`
+	Username   string `json:"username"`
+}
+
+// sealConnection returns the encrypted DSN and Entra ID settings.
+func (s *Store) sealConnection(c *model.Connection) (dsnEnc, entraEnc string, err error) {
+	if dsnEnc, err = s.cipher.Encrypt(c.DSN); err != nil {
+		return "", "", err
+	}
+	entraEnc, err = s.sealEntra(c.Entra)
+	return dsnEnc, entraEnc, err
 }
 
 func (s *Store) ListConnections(ctx context.Context) ([]model.Connection, error) {
@@ -150,15 +215,15 @@ func (s *Store) GetConnection(ctx context.Context, id int64) (model.Connection, 
 }
 
 func (s *Store) CreateConnection(ctx context.Context, c *model.Connection) error {
-	enc, err := s.cipher.Encrypt(c.DSN)
+	enc, entraEnc, err := s.sealConnection(c)
 	if err != nil {
 		return err
 	}
 	now := time.Now()
-	res, err := s.db.ExecContext(ctx, `INSERT INTO connections (name, type, description, dsn_enc, db_name, enabled,
-		allow_insert, allow_update, allow_delete, allow_ddl, max_rows, timeout_sec, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		c.Name, c.Type, c.Description, enc, c.Database, c.Enabled, c.AllowInsert, c.AllowUpdate,
+	res, err := s.db.ExecContext(ctx, `INSERT INTO connections (name, type, description, dsn_enc, auth, entra_enc, db_name,
+		enabled, allow_insert, allow_update, allow_delete, allow_ddl, max_rows, timeout_sec, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.Name, c.Type, c.Description, enc, c.Auth, entraEnc, c.Database, c.Enabled, c.AllowInsert, c.AllowUpdate,
 		c.AllowDelete, c.AllowDDL, c.MaxRows, c.TimeoutSec, now.UnixMilli(), now.UnixMilli())
 	if err != nil {
 		return uniqueErr(err, c.Name)
@@ -169,15 +234,15 @@ func (s *Store) CreateConnection(ctx context.Context, c *model.Connection) error
 }
 
 func (s *Store) UpdateConnection(ctx context.Context, c *model.Connection) error {
-	enc, err := s.cipher.Encrypt(c.DSN)
+	enc, entraEnc, err := s.sealConnection(c)
 	if err != nil {
 		return err
 	}
 	c.UpdatedAt = time.Now()
 	res, err := s.db.ExecContext(ctx, `UPDATE connections SET name = ?, type = ?, description = ?, dsn_enc = ?,
-		db_name = ?, enabled = ?, allow_insert = ?, allow_update = ?, allow_delete = ?, allow_ddl = ?,
-		max_rows = ?, timeout_sec = ?, updated_at = ? WHERE id = ?`,
-		c.Name, c.Type, c.Description, enc, c.Database, c.Enabled, c.AllowInsert, c.AllowUpdate,
+		auth = ?, entra_enc = ?, db_name = ?, enabled = ?, allow_insert = ?, allow_update = ?, allow_delete = ?,
+		allow_ddl = ?, max_rows = ?, timeout_sec = ?, updated_at = ? WHERE id = ?`,
+		c.Name, c.Type, c.Description, enc, c.Auth, entraEnc, c.Database, c.Enabled, c.AllowInsert, c.AllowUpdate,
 		c.AllowDelete, c.AllowDDL, c.MaxRows, c.TimeoutSec, c.UpdatedAt.UnixMilli(), c.ID)
 	if err != nil {
 		return uniqueErr(err, c.Name)

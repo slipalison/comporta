@@ -195,3 +195,77 @@ func TestCheckWritable(t *testing.T) {
 	st := DetectStorage(dir)
 	failIf(t, !st.Persistent || st.Path != dir, "outside a container the disk is persistent: %+v", st)
 }
+
+func TestEntraRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	c := plainCipher(t)
+	st, err := Open(filepath.Join(t.TempDir(), "comporta.db"), c)
+	failIf(t, err != nil, "%v", err)
+	defer func() { _ = st.Close() }()
+
+	e := &model.Entra{TenantID: "contoso.onmicrosoft.com", ClientID: "11111111-2222-3333-4444-555555555555",
+		Credential: model.EntraSecret, Secret: "s3cr3t~value", Username: "comporta-app"}
+	conn := model.Connection{Name: "pg", Type: model.Postgres, DSN: "postgres://h/db", Auth: model.AuthEntra, Entra: e}
+	err = st.CreateConnection(ctx, &conn)
+	failIf(t, err != nil, "%v", err)
+
+	var auth, sealed string
+	err = st.db.QueryRowContext(ctx, "SELECT auth, entra_enc FROM connections WHERE id = ?", conn.ID).Scan(&auth, &sealed)
+	failIf(t, err != nil || auth != "entra", "auth column: %q %v", auth, err)
+	failIf(t, !strings.HasPrefix(sealed, cipherPrefix) || strings.Contains(sealed, "s3cr3t") || strings.Contains(sealed, "contoso"),
+		"entra_enc must be sealed: %q", sealed)
+
+	got, err := st.GetConnection(ctx, conn.ID)
+	failIf(t, err != nil || got.Auth != model.AuthEntra || got.Entra == nil || *got.Entra != *e, "get: %+v %v", got.Entra, err)
+
+	// An update that keeps the settings (the UI sent a blank secret and the
+	// web layer kept the saved one) stores the same secret.
+	got.Description = "changed"
+	err = st.UpdateConnection(ctx, &got)
+	failIf(t, err != nil, "%v", err)
+	again, err := st.GetConnection(ctx, conn.ID)
+	failIf(t, err != nil || again.Entra == nil || again.Entra.Secret != "s3cr3t~value" || again.Description != "changed",
+		"after update: %+v %v", again.Entra, err)
+
+	// Back to a password in the DSN: the Entra ID settings are dropped.
+	again.Auth, again.Entra, again.DSN = model.AuthPassword, nil, "postgres://u:p@h/db"
+	err = st.UpdateConnection(ctx, &again)
+	failIf(t, err != nil, "%v", err)
+	plain, err := st.GetConnection(ctx, conn.ID)
+	failIf(t, err != nil || plain.Auth != model.AuthPassword || plain.Entra != nil, "password again: %+v %v", plain, err)
+	err = st.db.QueryRowContext(ctx, "SELECT entra_enc FROM connections WHERE id = ?", conn.ID).Scan(&sealed)
+	failIf(t, err != nil || sealed != "", "entra_enc must be cleared: %q %v", sealed, err)
+}
+
+// entra_enc is re-encrypted like dsn_enc when it was sealed in an old format.
+func TestOpenReencryptsLegacyEntra(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	const legacyHex = "8f2a6c1d9e0b4f3a7c5d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b"
+	keys, err := LoadKeys("frase antiga", legacyHex, dir)
+	failIf(t, err != nil, "%v", err)
+	path := filepath.Join(dir, "comporta.db")
+	legacy, _ := NewCipher(keys.Legacy)
+	st, err := Open(path, legacy)
+	failIf(t, err != nil, "%v", err)
+	e := &model.Entra{TenantID: "t", ClientID: "c", Credential: model.EntraSecret, Secret: "s", Username: "u"}
+	conn := model.Connection{Name: "a", Type: model.MySQL, DSN: "mysql://h/db", Auth: model.AuthEntra, Entra: e}
+	failIf(t, st.CreateConnection(ctx, &conn) != nil, "create")
+	// Both sealed columns as an old db-mcp volume would hold them.
+	var sealed, dsnSealed string
+	_ = st.db.QueryRowContext(ctx, "SELECT entra_enc, dsn_enc FROM connections").Scan(&sealed, &dsnSealed)
+	v1 := legacyPrefixV + strings.TrimPrefix(sealed, cipherPrefix)
+	dsnV1 := legacyPrefixV + strings.TrimPrefix(dsnSealed, cipherPrefix)
+	_, err = st.db.ExecContext(ctx, "UPDATE connections SET entra_enc = ?, dsn_enc = ?", v1, dsnV1)
+	failIf(t, err != nil, "%v", err)
+	_ = st.Close()
+
+	c, _ := NewCipherKeys(keys)
+	st, err = Open(path, c)
+	failIf(t, err != nil, "open: %v", err)
+	defer func() { _ = st.Close() }()
+	_ = st.db.QueryRowContext(ctx, "SELECT entra_enc FROM connections").Scan(&sealed)
+	failIf(t, c.Outdated(sealed), "entra_enc not re-encrypted: %q", sealed)
+	got, err := st.GetConnection(ctx, conn.ID)
+	failIf(t, err != nil || got.Entra == nil || *got.Entra != *e, "after re-encryption: %+v %v", got.Entra, err)
+}
