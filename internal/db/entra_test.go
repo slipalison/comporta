@@ -241,6 +241,10 @@ func TestEntraDSNChecks(t *testing.T) {
 		{model.SQLServer, "odbc:server=h;database=db;encrypt=yes;trustservercertificate=t", ErrEntraTLS},
 		{model.SQLServer, "sqlserver://h?database=db&encrypt=strict&TrustServerCertificate=true", nil}, // strict always verifies
 		{model.SQLServer, "server=h;database=db;TrustServerCertificate=false", nil},
+		// hostnameincertificate would accept a certificate for another name.
+		{model.SQLServer, "sqlserver://h?database=db&hostnameincertificate=evil.example.com", ErrEntraTLS},
+		{model.SQLServer, "server=h;database=db;HostNameInCertificate=evil.example.com", ErrEntraTLS},
+		{model.SQLServer, "sqlserver://h?database=db&hostnameincertificate=H", nil},
 		{model.Redis, "redis://h:6379/0", ErrEntraTLS},
 		{model.Redis, "rediss://:pw@h:6380/0", ErrEntraDSNPassword},
 		{model.Redis, "rediss://h:6380/0", nil},

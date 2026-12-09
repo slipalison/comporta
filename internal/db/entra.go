@@ -366,7 +366,8 @@ func withMSSQLEncrypt(dsn string) string {
 
 // sqlserverEntraConfig parses a SQL Server connection string for Entra ID:
 // no user or password (the token carries the identity), encrypted
-// (encrypt=true when it is not set) and the server's certificate verified.
+// (encrypt=true when it is not set) and the server's certificate verified
+// for the server's name.
 func sqlserverEntraConfig(dsn string) (msdsn.Config, error) {
 	p, err := sqlserverEntraParse(dsn)
 	if err != nil {
@@ -381,13 +382,16 @@ func sqlserverEntraConfig(dsn string) (msdsn.Config, error) {
 // mssqlVerifiesServer judges the TLS settings as the driver read them,
 // whatever the spelling (TrustServerCertificate, "trust server
 // certificate", yes, 1...). A pinned serverCertificate still checks the
-// certificate.
+// certificate; hostnameincertificate would accept one issued for another
+// name, so it must be the server's own.
 func mssqlVerifiesServer(p msdsn.Config) error {
 	switch {
 	case p.Encryption != msdsn.EncryptionRequired && p.Encryption != msdsn.EncryptionStrict:
 		return fmt.Errorf("%w: encrypt=%s (use true or strict, or leave it out)", ErrEntraTLS, p.Parameters[msdsn.Encrypt])
 	case p.TrustServerCertificate || p.TLSConfig == nil:
 		return fmt.Errorf("%w: TrustServerCertificate=true skips checking the server's certificate (leave it out)", ErrEntraTLS)
+	case !strings.EqualFold(p.TLSConfig.ServerName, p.Host):
+		return fmt.Errorf("%w: hostnameincertificate=%s accepts a certificate issued for another name (leave it out)", ErrEntraTLS, p.TLSConfig.ServerName)
 	}
 	return nil
 }

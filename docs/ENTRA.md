@@ -97,7 +97,7 @@ In Comporta:
 | Connection string | `sqlserver://myserver.database.windows.net?database=dbname&encrypt=true` |
 | User | none: SQL Server reads who the app is from the token |
 
-`encrypt=disable` or `encrypt=false` is refused, and so is `TrustServerCertificate=true` (in any spelling the driver takes), which skips checking the server's certificate. Leaving `encrypt` out is fine: Comporta sets `encrypt=true`. A `user id` or `password` in the string is refused.
+`encrypt=disable` or `encrypt=false` is refused, and so is `TrustServerCertificate=true` (in any spelling the driver takes), which skips checking the server's certificate, and a `hostnameincertificate` other than the server's own name. Leaving `encrypt` out is fine: Comporta sets `encrypt=true`. A `user id` or `password` in the string is refused.
 
 ### Azure Database for PostgreSQL Flexible Server
 
@@ -245,7 +245,7 @@ The token never got checked: the server does not know Entra ID. Use Azure SQL Da
 
 ### The server's certificate must be verified
 
-With Entra ID the access token goes to the database as the password, and it is valid on every server of that type for up to an hour. So Comporta accepts TLS only when the server's certificate is checked: `sslmode=verify-full` on PostgreSQL, `tls=true` on MySQL, `encrypt=true` (or `strict`) without `TrustServerCertificate=true` on SQL Server, and `rediss://` without `skip_verify` on Redis. There is no switch to turn this off.
+With Entra ID the access token goes to the database as the password, and it is valid on every server of that type for up to an hour. So Comporta accepts TLS only when the server's certificate is checked: `sslmode=verify-full` on PostgreSQL, `tls=true` on MySQL, `encrypt=true` (or `strict`) without `TrustServerCertificate=true` or another `hostnameincertificate` on SQL Server, and `rediss://` without `skip_verify` on Redis. There is no switch to turn this off.
 
 Azure's servers present certificates from public CAs, which the Comporta image already trusts: nothing to do. A server with a certificate from a private CA (a test bed, a proxy, an internal PKI) needs that CA trusted:
 
