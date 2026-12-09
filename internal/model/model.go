@@ -54,7 +54,7 @@ var DBTypes = map[DBType]DBTypeInfo{
 		Placeholder:     "$1, $2, ...",
 		DSNExample:      "postgres://user:pass@host:5432/dbname?sslmode=disable",
 		Entra:           true,
-		EntraDSNExample: "postgres://myserver.postgres.database.azure.com:5432/dbname?sslmode=require",
+		EntraDSNExample: "postgres://myserver.postgres.database.azure.com:5432/dbname?sslmode=verify-full",
 	},
 	SQLServer: {
 		Label:           "Microsoft SQL Server",

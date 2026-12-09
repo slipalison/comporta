@@ -287,6 +287,12 @@ func TestEntraValidation(t *testing.T) {
 		{"mysql tls", entraBody("mysql", "mysql://srv/db?tls=preferred", "secret", "s", "u"), "dsn", "entra_tls"},
 		{"sqlserver tls", entraBody("sqlserver", "sqlserver://srv?database=db&encrypt=disable", "secret", "s", ""), "dsn", "entra_tls"},
 		{"redis tls", entraBody("redis", "redis://c:6379/0", "secret", "s", objectGUID), "dsn", "entra_tls"},
+		// TLS without checking the server's certificate is refused too.
+		{"pg require", entraBody("postgres", pg+"?sslmode=require", "secret", "s", "u"), "dsn", "entra_tls"},
+		{"pg verify-ca", entraBody("postgres", pg+"?sslmode=verify-ca", "secret", "s", "u"), "dsn", "entra_tls"},
+		{"mysql skip-verify", entraBody("mysql", "mysql://srv/db?tls=skip-verify", "secret", "s", "u"), "dsn", "entra_tls"},
+		{"sqlserver trust", entraBody("sqlserver", "server=srv;database=db;TrustServerCertificate=true", "secret", "s", ""), "dsn", "entra_tls"},
+		{"redis skip_verify", entraBody("redis", "rediss://c:6380/0?skip_verify=true", "secret", "s", objectGUID), "dsn", "entra_tls"},
 	}
 	for _, tc := range cases {
 		rec := e.do(t, http.MethodPost, "/api/connections", tc.body)

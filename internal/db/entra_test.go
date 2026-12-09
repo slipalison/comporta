@@ -204,30 +204,63 @@ func TestEntraDSNChecks(t *testing.T) {
 		{model.Postgres, "host=h dbname=db sslmode=allow", ErrEntraTLS},
 		{model.Postgres, "postgres://h/db?sslmode=verify-full", nil},
 		{model.Postgres, "host=h dbname=db", nil},
+		// The server's certificate must be verified for its name.
+		{model.Postgres, "postgres://h/db?sslmode=require", ErrEntraTLS},
+		{model.Postgres, "postgres://h/db?sslmode=verify-ca", ErrEntraTLS},
+		{model.Postgres, "host=h dbname=db sslmode=require", ErrEntraTLS},
+		{model.Postgres, "postgres://h/db?ssl=true", nil}, // pgx reads sslmode=require from ssl=true, but the added verify-full wins
+		// Judged on what pgx does: it takes the last of a repeated key.
+		{model.Postgres, "host=h dbname=db sslmode=verify-full sslmode=disable", ErrEntraTLS},
+		{model.Postgres, "host=h dbname=db sslmode=verify-full sslmode=require", ErrEntraTLS},
+		{model.Postgres, "host=h dbname=db sslmode=require sslmode=verify-full", nil},
+		{model.Postgres, "postgres://h/db?sslmode=verify-full&sslmode=prefer", ErrEntraTLS},
+		{model.Postgres, "postgres://h,h2/db?sslmode=verify-full", nil},
 		{model.MySQL, "mysql://app:pw@h/db", ErrEntraDSNPassword},
 		{model.MySQL, "app:pw@tcp(h:3306)/db", ErrEntraDSNPassword},
 		{model.MySQL, "mysql://h/db?tls=false", ErrEntraTLS},
 		{model.MySQL, "mysql://h/db?tls=preferred", ErrEntraTLS},
 		{model.MySQL, "mysql://h/db", nil},
+		{model.MySQL, "mysql://h/db?tls=skip-verify", ErrEntraTLS},
+		{model.MySQL, "mysql://h/db?tls=SKIP-VERIFY", ErrEntraTLS},
+		{model.MySQL, "tcp(h:3306)/db?tls=skip-verify", ErrEntraTLS},
+		{model.MySQL, "mysql://h/db?tls=0", ErrEntraTLS},
+		{model.MySQL, "mysql://h/db?tls=true", nil},
 		{model.SQLServer, "sqlserver://sa:pw@h?database=db", ErrEntraDSNPassword},
 		{model.SQLServer, "server=h;user id=sa;password=pw;database=db", ErrEntraDSNPassword},
 		{model.SQLServer, "sqlserver://h?database=db&encrypt=disable", ErrEntraTLS},
 		{model.SQLServer, "sqlserver://h?database=db&encrypt=false", ErrEntraTLS},
 		{model.SQLServer, "sqlserver://h?database=db", nil},
+		{model.SQLServer, "sqlserver://h?database=db&TrustServerCertificate=true", ErrEntraTLS},
+		{model.SQLServer, "sqlserver://h?database=db&encrypt=true&trustservercertificate=yes", ErrEntraTLS},
+		{model.SQLServer, "server=h;database=db;TrustServerCertificate=True", ErrEntraTLS},
+		{model.SQLServer, "server=h;database=db;encrypt=true;Trust Server Certificate=1", ErrEntraTLS},
+		{model.SQLServer, "odbc:server=h;database=db;encrypt=yes;trustservercertificate=t", ErrEntraTLS},
+		{model.SQLServer, "sqlserver://h?database=db&encrypt=strict&TrustServerCertificate=true", nil}, // strict always verifies
+		{model.SQLServer, "server=h;database=db;TrustServerCertificate=false", nil},
 		{model.Redis, "redis://h:6379/0", ErrEntraTLS},
 		{model.Redis, "rediss://:pw@h:6380/0", ErrEntraDSNPassword},
 		{model.Redis, "rediss://h:6380/0", nil},
+		{model.Redis, "rediss://h:6380/0?skip_verify=true", ErrEntraTLS},
+		{model.Redis, "unix:///tmp/redis.sock", ErrEntraTLS},
 		{model.SQLite, "/x.db", ErrEntraUnsupported},
 	}
 	r := NewRegistry("")
 	for _, tc := range cases {
-		err := r.Validate(entraConn(tc.typ, tc.dsn, secretEntra("u")))
+		user := "u"
+		if tc.typ == model.Redis {
+			user = testObjectID
+		}
+		err := r.Validate(entraConn(tc.typ, tc.dsn, secretEntra(user)))
 		if (tc.want == nil && err != nil) || (tc.want != nil && !errors.Is(err, tc.want)) {
 			t.Errorf("%s %q: %v, want %v", tc.typ, tc.dsn, err, tc.want)
 		}
 	}
 	if err := r.Validate(entraConn(model.Postgres, "postgres://h/db", nil)); !errors.Is(err, ErrEntraMissing) {
 		t.Errorf("no settings: %v", err)
+	}
+	// A TLS config name nobody registered is refused by the driver.
+	if err := r.Validate(entraConn(model.MySQL, "mysql://h/db?tls=custom", secretEntra("u"))); err == nil {
+		t.Error("an unregistered tls config name must be refused")
 	}
 	c := entraConn(model.Postgres, "postgres://h/db", secretEntra("u"))
 	c.Auth = "kerberos"
@@ -237,12 +270,14 @@ func TestEntraDSNChecks(t *testing.T) {
 }
 
 func TestEntraTLSDefaults(t *testing.T) {
+	// Without sslmode PostgreSQL gets verify-full: TLS, the certificate
+	// checked for the host name, no plain text fallback.
 	pg, err := postgresEntraConfig("postgres://h:5432/db")
-	if err != nil || pg.TLSConfig == nil || len(pg.Fallbacks) != 0 {
-		t.Fatalf("postgres without sslmode must require TLS with no plaintext fallback: %+v %v", pg, err)
+	if err != nil || pg.TLSConfig == nil || pg.TLSConfig.InsecureSkipVerify || pg.TLSConfig.ServerName != "h" || len(pg.Fallbacks) != 0 {
+		t.Fatalf("postgres without sslmode must use verify-full: %+v %v", pg, err)
 	}
 	pgKV, err := postgresEntraConfig("host=h dbname=db")
-	if err != nil || pgKV.TLSConfig == nil || len(pgKV.Fallbacks) != 0 {
+	if err != nil || pgKV.TLSConfig == nil || pgKV.TLSConfig.InsecureSkipVerify || pgKV.TLSConfig.ServerName != "h" || len(pgKV.Fallbacks) != 0 {
 		t.Fatalf("postgres key/value: %v", err)
 	}
 	my, err := mysqlEntraConfig("mysql://h/db?multiStatements=true")
@@ -250,7 +285,7 @@ func TestEntraTLSDefaults(t *testing.T) {
 		t.Fatalf("mysql: %+v %v", my, err)
 	}
 	ms, err := sqlserverEntraConfig("sqlserver://h?database=db")
-	if err != nil || ms.Encryption != msdsn.EncryptionRequired || ms.TLSConfig == nil {
+	if err != nil || ms.Encryption != msdsn.EncryptionRequired || ms.TLSConfig == nil || ms.TLSConfig.InsecureSkipVerify || ms.TrustServerCertificate {
 		t.Fatalf("sqlserver URL: %+v %v", ms, err)
 	}
 	ms, err = sqlserverEntraConfig("server=h;database=db")
@@ -482,5 +517,23 @@ func TestRedisEntraEndToEnd(t *testing.T) {
 	})
 	if v, err := client.Get(ctxTimeout(t), "k").Result(); err != nil || v != "v" {
 		t.Fatalf("GET after re-auth: %q %v", v, err)
+	}
+}
+
+// The connection string the form shows as the example for Entra ID passes
+// the Entra ID checks of its type.
+func TestEntraDSNExamplesValid(t *testing.T) {
+	r := NewRegistry("")
+	for typ, info := range model.DBTypes {
+		if !info.Entra {
+			continue
+		}
+		user := "comporta-app"
+		if typ == model.Redis {
+			user = testObjectID
+		}
+		if err := r.Validate(entraConn(typ, info.EntraDSNExample, secretEntra(user))); err != nil {
+			t.Errorf("%s example %q: %v", typ, info.EntraDSNExample, err)
+		}
 	}
 }

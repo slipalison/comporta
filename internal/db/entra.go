@@ -20,6 +20,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 	mssql "github.com/microsoft/go-mssqldb"
 	"github.com/microsoft/go-mssqldb/msdsn"
@@ -65,7 +66,7 @@ var (
 	ErrEntraUnsupported = errors.New("this database type does not support Microsoft Entra ID sign-in")
 	ErrEntraMissing     = errors.New("the Microsoft Entra ID settings are missing")
 	ErrEntraDSNPassword = errors.New("with Microsoft Entra ID the connection string must not have a user or password: the access token is the password")
-	ErrEntraTLS         = errors.New("the connection must use TLS: Microsoft Entra ID sends the access token as the password")
+	ErrEntraTLS         = errors.New("the connection must use TLS with the server's certificate verified: Microsoft Entra ID sends the access token as the password")
 	ErrEntraCertificate = errors.New("the certificate must be a PEM with the certificate and its unencrypted RSA private key")
 )
 
@@ -164,19 +165,6 @@ func entraError(err error) error {
 	return &EntraTokenError{Msg: strings.TrimSpace(msg), Err: err}
 }
 
-// hasQueryParam reports whether a URL-form connection string sets key.
-func queryParam(dsn, key string) (string, bool, error) {
-	u, err := url.Parse(dsn)
-	if err != nil {
-		return "", false, err
-	}
-	v, ok := u.Query()[key]
-	if !ok || len(v) == 0 {
-		return "", false, nil
-	}
-	return v[len(v)-1], true, nil
-}
-
 func setQueryParam(dsn, key, value string) (string, error) {
 	u, err := url.Parse(dsn)
 	if err != nil {
@@ -194,15 +182,16 @@ func isURL(dsn string) bool {
 }
 
 var (
-	pgKVSSLMode  = regexp.MustCompile(`(?i)(?:^|\s)sslmode\s*=\s*'?([a-z-]*)`)
+	pgKVSSLMode  = regexp.MustCompile(`(?i)(?:^|\s)sslmode\s*=`)
 	pgKVPassword = regexp.MustCompile(`(?i)(?:^|\s)password\s*=`)
 )
 
 // postgresEntraConfig parses a PostgreSQL connection string for Entra ID:
-// no password, TLS required (sslmode=require when it is not set).
+// no password, and TLS with the server's certificate checked against its
+// host name (sslmode=verify-full, added when sslmode is not set). The token
+// is a bearer credential: sent to a server that is not checked, whoever sits
+// in the middle could use it.
 func postgresEntraConfig(dsn string) (*pgx.ConnConfig, error) {
-	var mode string
-	var set bool
 	if isURL(dsn) {
 		u, err := url.Parse(dsn)
 		if err != nil {
@@ -211,11 +200,8 @@ func postgresEntraConfig(dsn string) (*pgx.ConnConfig, error) {
 		if _, hasPass := u.User.Password(); hasPass || u.Query().Has("password") {
 			return nil, ErrEntraDSNPassword
 		}
-		if mode, set, err = queryParam(dsn, "sslmode"); err != nil {
-			return nil, err
-		}
-		if !set {
-			if dsn, err = setQueryParam(dsn, "sslmode", "require"); err != nil {
+		if !u.Query().Has("sslmode") {
+			if dsn, err = setQueryParam(dsn, "sslmode", "verify-full"); err != nil {
 				return nil, err
 			}
 		}
@@ -223,17 +209,36 @@ func postgresEntraConfig(dsn string) (*pgx.ConnConfig, error) {
 		if pgKVPassword.MatchString(dsn) {
 			return nil, ErrEntraDSNPassword
 		}
-		if m := pgKVSSLMode.FindStringSubmatch(dsn); m != nil {
-			mode = m[1]
-		} else {
-			dsn = strings.TrimSpace(dsn) + " sslmode=require"
+		if !pgKVSSLMode.MatchString(dsn) {
+			dsn = strings.TrimSpace(dsn) + " sslmode=verify-full"
 		}
 	}
-	switch strings.ToLower(mode) {
-	case "disable", "allow", "prefer":
-		return nil, fmt.Errorf("%w: sslmode=%s (use require, verify-ca or verify-full, or leave it out)", ErrEntraTLS, mode)
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
 	}
-	return pgx.ParseConfig(dsn)
+	// Judged on what pgx will do, not on the text: a repeated key, a quoted
+	// value or a service file all end up here.
+	if !pgVerifiesServer(&cfg.Config) {
+		return nil, fmt.Errorf("%w: use sslmode=verify-full, so the server's certificate is checked", ErrEntraTLS)
+	}
+	return cfg, nil
+}
+
+// pgVerifiesServer reports whether every attempt pgx makes (the host and its
+// fallbacks) is over TLS with the certificate verified for the host name.
+// verify-full is the only mode that does: disable has no TLS, allow and
+// prefer fall back to plain text, require and verify-ca skip the name check.
+func pgVerifiesServer(cfg *pgconn.Config) bool {
+	if cfg.TLSConfig == nil || cfg.TLSConfig.InsecureSkipVerify {
+		return false
+	}
+	for _, f := range cfg.Fallbacks {
+		if f.TLSConfig == nil || f.TLSConfig.InsecureSkipVerify {
+			return false
+		}
+	}
+	return true
 }
 
 // pgBeforeConnect signs every new PostgreSQL connection in with a current
@@ -250,8 +255,9 @@ func pgBeforeConnect(tok entraToken, user string) func(context.Context, *pgx.Con
 }
 
 // mysqlEntraConfig parses a MySQL connection string for Entra ID: no
-// password, TLS on (tls=true when it is not set). Azure takes the token
-// through the cleartext auth plugin, allowed here only because TLS is.
+// password, TLS on with the server's certificate verified (tls=true when it
+// is not set). Azure takes the token through the cleartext auth plugin,
+// allowed here only because TLS is.
 func mysqlEntraConfig(dsn string) (*mysql.Config, error) {
 	cfg, err := mysqlConfig(dsn)
 	if err != nil {
@@ -260,12 +266,14 @@ func mysqlEntraConfig(dsn string) (*mysql.Config, error) {
 	if cfg.Passwd != "" {
 		return nil, ErrEntraDSNPassword
 	}
-	switch strings.ToLower(cfg.TLSConfig) {
-	case "false", "preferred":
-		return nil, fmt.Errorf("%w: tls=%s (use true, or leave it out)", ErrEntraTLS, cfg.TLSConfig)
-	case "":
+	if cfg.TLSConfig == "" {
 		cfg.TLSConfig = "true"
 		cfg.TLS = nil // NewConnector builds it from TLSConfig, with the server name
+	} else if cfg.TLS == nil || cfg.TLS.InsecureSkipVerify || cfg.AllowFallbackToPlaintext {
+		// tls=false, preferred (plain text fallback) and skip-verify. The
+		// driver refuses a name no one registered with RegisterTLSConfig,
+		// and Comporta registers none.
+		return nil, fmt.Errorf("%w: tls=%s (use tls=true, or leave it out)", ErrEntraTLS, cfg.TLSConfig)
 	}
 	cfg.AllowFallbackToPlaintext = false
 	cfg.AllowCleartextPasswords = true
@@ -285,7 +293,7 @@ func mysqlBeforeConnect(tok entraToken, user string) func(context.Context, *mysq
 
 // sqlserverEntraConfig parses a SQL Server connection string for Entra ID:
 // no user or password (the token carries the identity), encrypted
-// (encrypt=true when it is not set).
+// (encrypt=true when it is not set) and the server's certificate verified.
 func sqlserverEntraConfig(dsn string) (msdsn.Config, error) {
 	p, err := msdsn.Parse(dsn)
 	if err != nil {
@@ -298,29 +306,45 @@ func sqlserverEntraConfig(dsn string) (msdsn.Config, error) {
 		if p.Encryption == msdsn.EncryptionOff || p.Encryption == msdsn.EncryptionDisabled {
 			return p, fmt.Errorf("%w: encrypt=%s (use true or strict, or leave it out)", ErrEntraTLS, v)
 		}
-		return p, nil
-	}
-	switch {
-	case isURL(dsn):
-		dsn, err = setQueryParam(dsn, msdsn.Encrypt, "true")
-		if err != nil {
+	} else {
+		// Without encrypt the driver also trusts any certificate.
+		switch {
+		case isURL(dsn):
+			dsn, err = setQueryParam(dsn, msdsn.Encrypt, "true")
+			if err != nil {
+				return p, err
+			}
+		default: // ADO (key=value;...) and odbc:
+			dsn = strings.TrimRight(strings.TrimSpace(dsn), ";") + ";encrypt=true"
+		}
+		if p, err = msdsn.Parse(dsn); err != nil {
 			return p, err
 		}
-	default: // ADO (key=value;...) and odbc:
-		dsn = strings.TrimRight(strings.TrimSpace(dsn), ";") + ";encrypt=true"
 	}
-	return msdsn.Parse(dsn)
+	// As the driver read it, whatever the spelling (TrustServerCertificate,
+	// "trust server certificate", yes, 1...). A pinned serverCertificate
+	// still checks the certificate.
+	if p.TrustServerCertificate || p.TLSConfig == nil {
+		return p, fmt.Errorf("%w: TrustServerCertificate=true skips checking the server's certificate (leave it out)", ErrEntraTLS)
+	}
+	return p, nil
 }
 
 // redisEntraOptions parses a Redis URL for Entra ID: rediss:// (Azure Redis
-// only takes TLS) and no password.
+// only takes TLS) with the certificate verified, and no password.
 func redisEntraOptions(dsn string) (*redis.Options, error) {
-	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(dsn)), "rediss://") {
-		return nil, fmt.Errorf("%w: use a rediss:// URL", ErrEntraTLS)
-	}
 	opts, err := redis.ParseURL(dsn)
 	if err != nil {
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(dsn)), "rediss://") {
+			return nil, fmt.Errorf("%w: use a rediss:// URL", ErrEntraTLS)
+		}
 		return nil, err
+	}
+	if opts.TLSConfig == nil {
+		return nil, fmt.Errorf("%w: use a rediss:// URL", ErrEntraTLS)
+	}
+	if opts.TLSConfig.InsecureSkipVerify {
+		return nil, fmt.Errorf("%w: skip_verify turns off the server's certificate check (leave it out)", ErrEntraTLS)
 	}
 	if opts.Password != "" {
 		return nil, ErrEntraDSNPassword
