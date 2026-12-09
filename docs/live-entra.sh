@@ -248,7 +248,7 @@ up)
 	. "$DIR/secrets"
 	for db in "$@"; do
 		running "ct-entra-$db" && continue
-		docker rm -f "ct-entra-$db" >/dev/null 2>&1 || true
+		docker rm -f -v "ct-entra-$db" >/dev/null 2>&1 || true
 		"up_$db"
 		echo "ct-entra-$db ready" >&2
 	done
@@ -259,7 +259,7 @@ env)
 	cat "$DIR/env"
 	;;
 down)
-	docker rm -f "${NAMES[@]}" >/dev/null 2>&1 || true
+	docker rm -f -v "${NAMES[@]}" >/dev/null 2>&1 || true
 	rm -rf "$DIR"
 	;;
 *)
