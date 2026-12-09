@@ -1,6 +1,6 @@
 module github.com/slipalison/comporta
 
-go 1.27.5
+go 1.27.3
 
 require (
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.23.1
