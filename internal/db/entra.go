@@ -1,0 +1,579 @@
+package db
+
+import (
+	"context"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+	mssql "github.com/microsoft/go-mssqldb"
+	"github.com/microsoft/go-mssqldb/msdsn"
+	"github.com/redis/go-redis/v9"
+	"github.com/redis/go-redis/v9/auth"
+
+	"github.com/slipalison/comporta/internal/model"
+)
+
+// EntraOptions configures how service principals reach Microsoft Entra ID.
+// The zero value is production: the Azure public cloud, or the authority in
+// AZURE_AUTHORITY_HOST (sovereign clouds), which azidentity reads itself.
+// Tests and the live harness point it at internal/entramock.
+type EntraOptions struct {
+	ClientOptions azcore.ClientOptions
+	// DisableInstanceDiscovery skips MSAL's metadata request to
+	// login.microsoftonline.com: for private clouds and local mocks only.
+	DisableInstanceDiscovery bool
+}
+
+// Access token audiences of the Azure databases.
+const (
+	scopeSQLServer = "https://database.windows.net/.default"
+	// Azure Database for PostgreSQL and for MySQL share the OSS RDBMS audience.
+	scopeOSSRDBMS = "https://ossrdbms-aad.database.windows.net/.default"
+	scopeRedis    = "https://redis.azure.com/.default"
+)
+
+func entraScope(t model.DBType) string {
+	switch t {
+	case model.SQLServer:
+		return scopeSQLServer
+	case model.Postgres, model.MySQL:
+		return scopeOSSRDBMS
+	case model.Redis:
+		return scopeRedis
+	}
+	return ""
+}
+
+// Validation errors of an Entra ID connection, for the UI to map to fields.
+var (
+	ErrEntraUnsupported = errors.New("this database type does not support Microsoft Entra ID sign-in")
+	ErrEntraMissing     = errors.New("the Microsoft Entra ID settings are missing")
+	ErrEntraDSNPassword = errors.New("with Microsoft Entra ID the connection string must not have a user or password: the access token is the password")
+	ErrEntraTLS         = errors.New("Microsoft Entra ID sends the access token as the password, so the connection must use TLS")
+	ErrEntraCertificate = errors.New("the certificate must be a PEM with the certificate and its unencrypted RSA private key")
+)
+
+// CheckEntraCertificate reports whether pemData is usable as a certificate
+// credential: at least one certificate and the RSA private key that matches
+// the first one, not encrypted (Comporta has nowhere to keep a passphrase).
+func CheckEntraCertificate(pemData string) error {
+	_, _, err := parseEntraCertificate(pemData)
+	return err
+}
+
+func parseEntraCertificate(pemData string) ([]*x509.Certificate, *rsa.PrivateKey, error) {
+	certs, key, err := azidentity.ParseCertificates([]byte(pemData), nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %v", ErrEntraCertificate, err)
+	}
+	rsaKey, ok := key.(*rsa.PrivateKey)
+	if !ok {
+		// MSAL signs the client assertion with PS256.
+		return nil, nil, fmt.Errorf("%w: the private key is not RSA", ErrEntraCertificate)
+	}
+	pub, ok := certs[0].PublicKey.(*rsa.PublicKey)
+	if !ok || !pub.Equal(&rsaKey.PublicKey) {
+		return nil, nil, fmt.Errorf("%w: the private key does not belong to the certificate", ErrEntraCertificate)
+	}
+	return certs, rsaKey, nil
+}
+
+func newEntraCredential(e *model.Entra, o EntraOptions) (azcore.TokenCredential, error) {
+	if e == nil {
+		return nil, ErrEntraMissing
+	}
+	switch e.Credential {
+	case model.EntraSecret:
+		return azidentity.NewClientSecretCredential(e.TenantID, e.ClientID, e.Secret,
+			&azidentity.ClientSecretCredentialOptions{ClientOptions: o.ClientOptions, DisableInstanceDiscovery: o.DisableInstanceDiscovery})
+	case model.EntraCertificate:
+		certs, key, err := parseEntraCertificate(e.Secret)
+		if err != nil {
+			return nil, err
+		}
+		return azidentity.NewClientCertificateCredential(e.TenantID, e.ClientID, certs, key,
+			&azidentity.ClientCertificateCredentialOptions{ClientOptions: o.ClientOptions, DisableInstanceDiscovery: o.DisableInstanceDiscovery})
+	}
+	return nil, fmt.Errorf("unknown Entra ID credential %q: use %q or %q", e.Credential, model.EntraSecret, model.EntraCertificate)
+}
+
+// entraToken gets access tokens for one database. The credential caches
+// them (in memory, per handle) and fetches a new one when the cached token
+// is within 5 minutes of expiring.
+type entraToken struct {
+	cred  azcore.TokenCredential
+	scope string
+}
+
+func (t entraToken) get(ctx context.Context) (azcore.AccessToken, error) {
+	tok, err := t.cred.GetToken(ctx, policy.TokenRequestOptions{Scopes: []string{t.scope}})
+	if err != nil {
+		return tok, entraError(err)
+	}
+	return tok, nil
+}
+
+// token is the shape the SQL Server driver asks for.
+func (t entraToken) token(ctx context.Context) (string, error) {
+	tok, err := t.get(ctx)
+	return tok.Token, err
+}
+
+// EntraTokenError is a failure to get an access token. Its message is the
+// useful line of azidentity's multi-line report (the AADSTS code and text);
+// the full error is still reachable with errors.Unwrap.
+type EntraTokenError struct {
+	Msg string
+	Err error
+}
+
+func (e *EntraTokenError) Error() string { return "Entra ID: could not get a token: " + e.Msg }
+func (e *EntraTokenError) Unwrap() error { return e.Err }
+
+var (
+	// In azidentity's report the response body is indented JSON, so the
+	// description ends at its closing quote or at its escaped \r\n.
+	aadstsRe       = regexp.MustCompile(`AADSTS\d+:[^"\\\r\n]*`)
+	troubleshootRe = regexp.MustCompile(`\.?\s*To troubleshoot, visit \S+`)
+)
+
+func entraError(err error) error {
+	msg := err.Error()
+	if m := aadstsRe.FindString(msg); m != "" {
+		msg = m
+	} else {
+		msg, _, _ = strings.Cut(msg, "\n")
+		msg = troubleshootRe.ReplaceAllString(msg, "")
+	}
+	return &EntraTokenError{Msg: strings.TrimSpace(msg), Err: err}
+}
+
+// hasQueryParam reports whether a URL-form connection string sets key.
+func queryParam(dsn, key string) (string, bool, error) {
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return "", false, err
+	}
+	v, ok := u.Query()[key]
+	if !ok || len(v) == 0 {
+		return "", false, nil
+	}
+	return v[len(v)-1], true, nil
+}
+
+func setQueryParam(dsn, key, value string) (string, error) {
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	q.Set(key, value)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func isURL(dsn string) bool {
+	scheme, _, ok := strings.Cut(dsn, "://")
+	return ok && !strings.ContainsAny(scheme, " =;")
+}
+
+var (
+	pgKVSSLMode  = regexp.MustCompile(`(?i)(?:^|\s)sslmode\s*=\s*'?([a-z-]*)`)
+	pgKVPassword = regexp.MustCompile(`(?i)(?:^|\s)password\s*=`)
+)
+
+// postgresEntraConfig parses a PostgreSQL connection string for Entra ID:
+// no password, TLS required (sslmode=require when it is not set).
+func postgresEntraConfig(dsn string) (*pgx.ConnConfig, error) {
+	var mode string
+	var set bool
+	if isURL(dsn) {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			return nil, err
+		}
+		if _, hasPass := u.User.Password(); hasPass || u.Query().Has("password") {
+			return nil, ErrEntraDSNPassword
+		}
+		if mode, set, err = queryParam(dsn, "sslmode"); err != nil {
+			return nil, err
+		}
+		if !set {
+			if dsn, err = setQueryParam(dsn, "sslmode", "require"); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		if pgKVPassword.MatchString(dsn) {
+			return nil, ErrEntraDSNPassword
+		}
+		if m := pgKVSSLMode.FindStringSubmatch(dsn); m != nil {
+			mode, set = m[1], true
+		} else {
+			dsn = strings.TrimSpace(dsn) + " sslmode=require"
+		}
+	}
+	switch strings.ToLower(mode) {
+	case "disable", "allow", "prefer":
+		return nil, fmt.Errorf("%w: sslmode=%s (use require, verify-ca or verify-full, or leave it out)", ErrEntraTLS, mode)
+	}
+	return pgx.ParseConfig(dsn)
+}
+
+// pgBeforeConnect signs every new PostgreSQL connection in with a current
+// token: Azure checks it only at login, so an open connection outlives it.
+func pgBeforeConnect(tok entraToken, user string) func(context.Context, *pgx.ConnConfig) error {
+	return func(ctx context.Context, cc *pgx.ConnConfig) error {
+		t, err := tok.get(ctx)
+		if err != nil {
+			return err
+		}
+		cc.User, cc.Password = user, t.Token
+		return nil
+	}
+}
+
+// mysqlEntraConfig parses a MySQL connection string for Entra ID: no
+// password, TLS on (tls=true when it is not set). Azure takes the token
+// through the cleartext auth plugin, allowed here only because TLS is.
+func mysqlEntraConfig(dsn string) (*mysql.Config, error) {
+	cfg, err := mysqlConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Passwd != "" {
+		return nil, ErrEntraDSNPassword
+	}
+	switch strings.ToLower(cfg.TLSConfig) {
+	case "false", "preferred":
+		return nil, fmt.Errorf("%w: tls=%s (use true, or leave it out)", ErrEntraTLS, cfg.TLSConfig)
+	case "":
+		cfg.TLSConfig = "true"
+		cfg.TLS = nil // NewConnector builds it from TLSConfig, with the server name
+	}
+	cfg.AllowFallbackToPlaintext = false
+	cfg.AllowCleartextPasswords = true
+	return cfg, nil
+}
+
+func mysqlBeforeConnect(tok entraToken, user string) func(context.Context, *mysql.Config) error {
+	return func(ctx context.Context, cfg *mysql.Config) error {
+		t, err := tok.get(ctx)
+		if err != nil {
+			return err
+		}
+		cfg.User, cfg.Passwd = user, t.Token
+		return nil
+	}
+}
+
+// sqlserverEntraConfig parses a SQL Server connection string for Entra ID:
+// no user or password (the token carries the identity), encrypted
+// (encrypt=true when it is not set).
+func sqlserverEntraConfig(dsn string) (msdsn.Config, error) {
+	p, err := msdsn.Parse(dsn)
+	if err != nil {
+		return p, err
+	}
+	if p.User != "" || p.Password != "" {
+		return p, ErrEntraDSNPassword
+	}
+	if v, ok := p.Parameters[msdsn.Encrypt]; ok {
+		if p.Encryption == msdsn.EncryptionOff || p.Encryption == msdsn.EncryptionDisabled {
+			return p, fmt.Errorf("%w: encrypt=%s (use true or strict, or leave it out)", ErrEntraTLS, v)
+		}
+		return p, nil
+	}
+	switch {
+	case isURL(dsn):
+		dsn, err = setQueryParam(dsn, msdsn.Encrypt, "true")
+		if err != nil {
+			return p, err
+		}
+	default: // ADO (key=value;...) and odbc:
+		dsn = strings.TrimRight(strings.TrimSpace(dsn), ";") + ";encrypt=true"
+	}
+	return msdsn.Parse(dsn)
+}
+
+// redisEntraOptions parses a Redis URL for Entra ID: rediss:// (Azure Redis
+// only takes TLS) and no password.
+func redisEntraOptions(dsn string) (*redis.Options, error) {
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(dsn)), "rediss://") {
+		return nil, fmt.Errorf("%w: use a rediss:// URL", ErrEntraTLS)
+	}
+	opts, err := redis.ParseURL(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Password != "" {
+		return nil, ErrEntraDSNPassword
+	}
+	return opts, nil
+}
+
+// validateEntra checks an Entra ID connection without reaching Entra or the
+// database.
+func validateEntra(c model.Connection) error {
+	if !c.Type.SupportsEntra() {
+		return ErrEntraUnsupported
+	}
+	if c.Entra == nil {
+		return ErrEntraMissing
+	}
+	if c.Entra.Credential == model.EntraCertificate {
+		if err := CheckEntraCertificate(c.Entra.Secret); err != nil {
+			return err
+		}
+	}
+	var err error
+	switch c.Type {
+	case model.Postgres:
+		_, err = postgresEntraConfig(c.DSN)
+	case model.MySQL:
+		_, err = mysqlEntraConfig(c.DSN)
+	case model.SQLServer:
+		_, err = sqlserverEntraConfig(c.DSN)
+	case model.Redis:
+		_, err = redisEntraOptions(c.DSN)
+	}
+	return err
+}
+
+// entraToken returns the token source for a connection, with a credential
+// of its own: the token cache lives in it, one per pool.
+func (r *Registry) entraToken(c model.Connection) (entraToken, error) {
+	r.entraMu.Lock()
+	o := r.entra
+	r.entraMu.Unlock()
+	cred, err := newEntraCredential(c.Entra, o)
+	if err != nil {
+		return entraToken{}, err
+	}
+	return entraToken{cred: cred, scope: entraScope(c.Type)}, nil
+}
+
+// openEntra opens a pool that signs in with Entra ID access tokens.
+func (r *Registry) openEntra(c model.Connection) (*handle, error) {
+	if err := validateEntra(c); err != nil {
+		return nil, err
+	}
+	tok, err := r.entraToken(c)
+	if err != nil {
+		return nil, err
+	}
+	user := strings.TrimSpace(c.Entra.Username)
+	switch c.Type {
+	case model.Postgres:
+		cfg, err := postgresEntraConfig(c.DSN)
+		if err != nil {
+			return nil, err
+		}
+		return &handle{sql: sqlPool(stdlib.OpenDB(*cfg, stdlib.OptionBeforeConnect(pgBeforeConnect(tok, user))))}, nil
+	case model.MySQL:
+		cfg, err := mysqlEntraConfig(c.DSN)
+		if err != nil {
+			return nil, err
+		}
+		cfg.User = user
+		if err := cfg.Apply(mysql.BeforeConnect(mysqlBeforeConnect(tok, user))); err != nil {
+			return nil, err
+		}
+		conn, err := mysql.NewConnector(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return &handle{sql: sqlPool(sql.OpenDB(conn))}, nil
+	case model.SQLServer:
+		p, err := sqlserverEntraConfig(c.DSN)
+		if err != nil {
+			return nil, err
+		}
+		conn, err := mssql.NewSecurityTokenConnector(p, tok.token)
+		if err != nil {
+			return nil, err
+		}
+		return &handle{sql: sqlPool(sql.OpenDB(conn))}, nil
+	case model.Redis:
+		opts, err := redisEntraOptions(c.DSN)
+		if err != nil {
+			return nil, err
+		}
+		creds := newRedisCredentials(tok, user, r.redisRefresh)
+		redisDefaults(opts)
+		opts.Username, opts.Password = "", ""
+		opts.StreamingCredentialsProvider = creds
+		if r.redisHook != nil {
+			r.redisHook(opts)
+		}
+		return &handle{redis: redis.NewClient(opts), closers: []func(){creds.Close}}, nil
+	}
+	return nil, ErrEntraUnsupported
+}
+
+// entraFingerprint identifies the sign-in settings, secret included, by a
+// digest so the registry does not keep another copy of the secret.
+func entraFingerprint(c model.Connection) string {
+	if c.Auth != model.AuthEntra || c.Entra == nil {
+		return string(c.Auth)
+	}
+	e := c.Entra
+	sum := sha256.Sum256([]byte(strings.Join([]string{e.TenantID, e.ClientID, e.Credential, e.Secret, e.Username}, "\x00")))
+	return string(c.Auth) + ":" + hex.EncodeToString(sum[:])
+}
+
+// redisRefresh is when the Redis credentials fetch the next token.
+type redisRefresh struct {
+	// lead: Azure Redis drops a connection whose token expires, unless it is
+	// sent AUTH with a new one first; it asks for at least 3 minutes ahead.
+	// 4 minutes is also inside MSAL's 5-minute window, so the credential
+	// returns a new token instead of the cached one.
+	lead time.Duration
+	// floor is the shortest wait between refreshes (for tokens that live
+	// less than lead) and retry the wait after a failed one.
+	floor, retry time.Duration
+}
+
+var defaultRedisRefresh = redisRefresh{lead: 4 * time.Minute, floor: 10 * time.Second, retry: 15 * time.Second}
+
+// redisCredentials is a go-redis StreamingCredentialsProvider: every pooled
+// connection subscribes; before the token expires a new one is fetched and
+// pushed to them, and go-redis sends AUTH <object id> <token> on each one
+// (when it is idle) so Azure does not close it.
+type redisCredentials struct {
+	tok      entraToken
+	username string
+	timing   redisRefresh
+
+	mu        sync.Mutex
+	listeners map[auth.CredentialsListener]struct{}
+	expires   time.Time
+	running   bool
+	done      chan struct{}
+	closed    bool
+}
+
+func newRedisCredentials(tok entraToken, username string, timing redisRefresh) *redisCredentials {
+	if timing == (redisRefresh{}) {
+		timing = defaultRedisRefresh
+	}
+	return &redisCredentials{tok: tok, username: username, timing: timing,
+		listeners: map[auth.CredentialsListener]struct{}{}, done: make(chan struct{})}
+}
+
+// fetch gets a token: the cached one while it has more than 5 minutes left.
+func (p *redisCredentials) fetch() (auth.Credentials, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	t, err := p.tok.get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	p.expires = t.ExpiresOn
+	p.mu.Unlock()
+	return auth.NewBasicCredentials(p.username, t.Token), nil
+}
+
+func (p *redisCredentials) Subscribe(l auth.CredentialsListener) (auth.Credentials, auth.UnsubscribeFunc, error) {
+	creds, err := p.fetch()
+	if err != nil {
+		return nil, nil, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, nil, errors.New("redis: Entra ID credentials closed")
+	}
+	p.listeners[l] = struct{}{}
+	if !p.running {
+		p.running = true
+		go p.refreshLoop()
+	}
+	unsubscribe := func() error {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		delete(p.listeners, l)
+		return nil
+	}
+	return creds, unsubscribe, nil
+}
+
+// Close stops the refreshes; the client is closing.
+func (p *redisCredentials) Close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.closed {
+		p.closed = true
+		close(p.done)
+	}
+}
+
+// nextRefresh is how long to wait before fetching the next token.
+func (p *redisCredentials) nextRefresh() time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	wait := time.Until(p.expires.Add(-p.timing.lead))
+	if wait < p.timing.floor {
+		// A token that lives less than lead: refresh halfway to expiry.
+		wait = max(p.timing.floor, time.Until(p.expires)/2)
+	}
+	return wait
+}
+
+func (p *redisCredentials) snapshot() []auth.CredentialsListener {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]auth.CredentialsListener, 0, len(p.listeners))
+	for l := range p.listeners {
+		out = append(out, l)
+	}
+	return out
+}
+
+func (p *redisCredentials) refreshLoop() {
+	wait := p.nextRefresh()
+	for {
+		select {
+		case <-p.done:
+			return
+		case <-time.After(wait):
+		}
+		listeners := p.snapshot()
+		if len(listeners) == 0 {
+			// No connection left: stop until the next one subscribes.
+			p.mu.Lock()
+			p.running = false
+			p.mu.Unlock()
+			return
+		}
+		creds, err := p.fetch()
+		if err != nil {
+			for _, l := range listeners {
+				l.OnError(err)
+			}
+			wait = p.timing.retry
+			continue
+		}
+		for _, l := range listeners {
+			l.OnNext(creds)
+		}
+		wait = p.nextRefresh()
+	}
+}

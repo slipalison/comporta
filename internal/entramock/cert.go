@@ -79,3 +79,22 @@ func thumbprints(cert *x509.Certificate) (s256, s1 []byte) {
 	b := sha1.Sum(cert.Raw) // #nosec G401 -- see the import
 	return a[:], b[:]
 }
+
+// NewServerCertificate generates a self-signed certificate valid for the
+// given host names and IP addresses, for test servers (a TLS Redis, say).
+func NewServerCertificate(hosts ...string) (Certificate, error) {
+	var names []string
+	var ips []net.IP
+	for _, h := range hosts {
+		if ip := net.ParseIP(h); ip != nil {
+			ips = append(ips, ip)
+		} else {
+			names = append(names, h)
+		}
+	}
+	cn := "entramock"
+	if len(hosts) > 0 {
+		cn = hosts[0]
+	}
+	return newCertificate(cn, names, ips)
+}
