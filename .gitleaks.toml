@@ -17,7 +17,8 @@ regexes = ['''^live-entra-0123456789$''']
 [[allowlists]]
 description = "Not a key: the truncated, fake encrypted-key block that internal/web/web_test.go sends to check that Comporta refuses keys with a passphrase."
 targetRules = ["private-key"]
-regexes = ['''^-----BEGIN ENCRYPTED PRIVATE KEY-----\\nMIIBvTBXBgkqhkiG9w0BBQ0wSjApBgkqhkiG9w0BBQwwHAQI\\n-----END ENCRYPTED PRIVATE KEY-----$''']
+# Matched by the fake body alone: a whole PEM block here would itself be flagged by Trivy.
+regexes = ['''\\nMIIBvTBXBgkqhkiG9w0BBQ0wSjApBgkqhkiG9w0BBQwwHAQI\\n''']
 
 [[allowlists]]
 description = "Not a key: the regular expressions in internal/web/static/app.js (pemProblem) that look for PEM headers in what the admin pastes."
