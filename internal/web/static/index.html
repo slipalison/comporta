@@ -83,6 +83,37 @@
       <button type="button" class="btn btn-sm" id="storage-dismiss" data-i18n="storage.dismiss">Got it</button>
     </aside>
 
+    <form class="filters conn-filters" id="conn-filters" role="search" hidden data-i18n-attr="aria-label:connf.label" aria-label="Filter the connections">
+      <div class="field field-search">
+        <label for="cf-q" data-i18n="connf.search">Search</label>
+        <div class="input-icon">
+          <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+          <input type="search" id="cf-q" name="q" data-i18n-attr="placeholder:connf.searchPlaceholder" aria-keyshortcuts="/" autocomplete="off">
+        </div>
+      </div>
+      <div class="field">
+        <label for="cf-type" data-i18n="connf.type">Database</label>
+        <select id="cf-type" name="type"><option value="" data-i18n="audit.all">All</option></select>
+      </div>
+      <div class="field">
+        <label for="cf-access" data-i18n="connf.access">Access</label>
+        <select id="cf-access" name="access">
+          <option value="" data-i18n="audit.all">All</option><option value="read" data-i18n="risk.read">Read-only</option><option value="write" data-i18n="risk.write">Read and write</option><option value="full" data-i18n="risk.full">Full access</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="cf-state" data-i18n="connf.state">For the AI</label>
+        <select id="cf-state" name="state">
+          <option value="" data-i18n="audit.all">All</option><option value="visible" data-i18n="conn.visible">Visible to the AI</option><option value="hidden" data-i18n="conn.hidden">Hidden from the AI</option>
+        </select>
+      </div>
+      <div class="field field-reset">
+        <button type="reset" class="btn btn-ghost" id="cf-reset" hidden data-i18n="audit.clear">Clear filters</button>
+      </div>
+    </form>
+
+    <output class="audit-summary" id="conn-summary"></output>
+
     <output id="conn-loading" class="loading">
       <span class="spinner" aria-hidden="true"></span> <span data-i18n="conn.loading">Loading connections…</span>
     </output>
@@ -97,6 +128,11 @@
       <button type="button" class="btn btn-primary" data-act="new">
         <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span data-i18n="onboard.cta">Add your first connection</span>
       </button>
+    </div>
+
+    <div class="empty-state" id="conn-nomatch" hidden>
+      <p><b data-i18n="connf.empty">No connection matches these filters.</b></p>
+      <p><button type="button" class="btn btn-sm" id="cf-clear" data-i18n="audit.clear">Clear filters</button></p>
     </div>
 
     <ul id="conn-list" class="conn-list" data-i18n-attr="aria-label:conn.listLabel" aria-label="Saved connections"></ul>

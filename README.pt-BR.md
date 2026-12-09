@@ -191,7 +191,7 @@ No MongoDB as operações são estruturadas: `$merge` exige insert e update, `$o
 
 - **Idiomas:** inglês e português. O Comporta segue o idioma do navegador, e o seletor no topo troca na hora; a escolha fica guardada.
 - **Segura por desenho:** confirmação antes de liberar escrita destrutiva ou excluir uma conexão, **Desfazer** depois de toda troca de permissão e aviso antes de descartar um formulário editado.
-- **Rápida de usar:** `n` abre uma nova conexão e `/` busca na auditoria. Os filtros ficam no endereço (`#/audit?status=denied`), então o botão voltar e os favoritos funcionam.
+- **Rápida de usar:** `n` abre uma nova conexão e `/` busca. Com duas conexões ou mais, dá para filtrá-las por nome, descrição, banco, host, tipo de banco, acesso (somente leitura, leitura e escrita, total) e se a IA as enxerga. Os filtros ficam no endereço (`#/connections?type=postgres`, `#/audit?status=denied`), então o botão voltar e os favoritos funcionam.
 - **Acessível:** conferida com axe-core (WCAG 2.2 AA, nenhuma violação em 320, 390 e 1440 px, temas claro e escuro), com navegação por teclado e rótulos para leitor de tela. O contraste das cores é verificado por teste (`internal/web/contrast_test.go`).
 
 Ela foi desenhada com o [kit Leis de UX](https://github.com/slipalison/leis-de-ux). As decisões principais:

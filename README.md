@@ -191,7 +191,7 @@ MongoDB operations are structured: `$merge` needs insert and update, `$out` need
 
 - **Languages:** English and Portuguese. Comporta follows your browser's language, and you can switch with the selector at the top; the choice is remembered.
 - **Safe by design:** confirmation before allowing destructive writes or deleting a connection, **Undo** after every permission change, and a warning before discarding an edited form.
-- **Fast to use:** press `n` for a new connection and `/` to search the audit log. Filters live in the address (`#/audit?status=denied`), so the back button and bookmarks work.
+- **Fast to use:** press `n` for a new connection and `/` to search. With two or more connections, filter them by name, description, database, host, database type, access (read-only, read and write, full) and whether the AI sees them. Filters live in the address (`#/connections?type=postgres`, `#/audit?status=denied`), so the back button and bookmarks work.
 - **Accessible:** checked with axe-core (WCAG 2.2 AA, no violations at 320, 390 and 1440 px, light and dark themes), with keyboard navigation and screen-reader labels. Color contrast is verified by a test (`internal/web/contrast_test.go`).
 
 It was designed with the [UX Laws kit](https://github.com/slipalison/leis-de-ux). The main decisions:

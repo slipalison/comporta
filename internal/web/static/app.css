@@ -324,6 +324,7 @@ main.wrap { padding: var(--s6) var(--s5) var(--s7); outline: none; }
 .field > label, .field-row label { font-weight: 600; font-size: 0.9375rem; }
 .filters .field > label { font-size: 0.8125rem; color: var(--muted); }
 .field-reset { justify-content: flex-end; }
+#conn-summary:empty { display: none; }
 .optional { color: var(--muted); font-weight: 400; }
 
 input[type="text"], input[type="search"], input[type="password"], input[type="number"],
