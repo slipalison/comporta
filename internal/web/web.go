@@ -287,7 +287,7 @@ func (s *Server) validateDSN(c model.Connection) error {
 			Msg: "with Entra ID leave the user and password out of the connection string (the token is the password), e.g. " + info.EntraDSNExample}
 	case errors.Is(err, db.ErrEntraTLS):
 		return &fieldError{Field: "dsn", Code: "entra_tls", Params: example,
-			Msg: "Entra ID needs TLS: the token goes as the password. " + err.Error() + ", e.g. " + info.EntraDSNExample}
+			Msg: err.Error() + "; e.g. " + info.EntraDSNExample}
 	case errors.Is(err, db.ErrEntraCertificate):
 		return &fieldError{Field: "entra.secret", Code: "entra_certificate", Msg: err.Error()}
 	case errors.Is(err, db.ErrEntraUnsupported):
