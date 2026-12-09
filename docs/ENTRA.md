@@ -97,7 +97,7 @@ In Comporta:
 | Connection string | `sqlserver://myserver.database.windows.net?database=dbname&encrypt=true` |
 | User | none: SQL Server reads who the app is from the token |
 
-`encrypt=disable` or `encrypt=false` is refused. Leaving `encrypt` out is fine: Comporta sets `encrypt=true`. A `user id` or `password` in the string is refused.
+`encrypt=disable` or `encrypt=false` is refused, and so is `TrustServerCertificate=true` (in any spelling the driver takes), which skips checking the server's certificate. Leaving `encrypt` out is fine: Comporta sets `encrypt=true`. A `user id` or `password` in the string is refused.
 
 ### Azure Database for PostgreSQL Flexible Server
 
@@ -118,10 +118,10 @@ In Comporta:
 
 | Field | Value |
 |---|---|
-| Connection string | `postgres://myserver.postgres.database.azure.com:5432/dbname?sslmode=require` |
+| Connection string | `postgres://myserver.postgres.database.azure.com:5432/dbname?sslmode=verify-full` |
 | **Database role** | the name given to `pgaadauth_create_principal`, here `comporta` |
 
-`sslmode=disable`, `allow` and `prefer` are refused. `require`, `verify-ca` and `verify-full` work. Left out, Comporta uses `require`.
+Only `sslmode=verify-full` is accepted: it checks the server's certificate and that it was issued for the host name. `disable`, `allow`, `prefer`, `require` and `verify-ca` are refused. Left out, Comporta uses `verify-full`. Azure's certificates chain to public roots, which the Comporta image trusts; for a server with a private CA see [the certificate check](#the-servers-certificate-must-be-verified).
 
 ### Azure Database for MySQL Flexible Server
 
@@ -144,7 +144,7 @@ In Comporta:
 | Connection string | `mysql://myserver.mysql.database.azure.com:3306/dbname?tls=true` |
 | **Database user** | the name given to `CREATE AADUSER`, here `comporta` |
 
-Azure takes the token as a clear-text password. Comporta does this on its own (it turns on the MySQL clear-text plugin, and only with TLS). You do not set `allowCleartextPasswords`. `tls=false` and `tls=preferred` are refused; left out, Comporta uses `tls=true`.
+Azure takes the token as a clear-text password. Comporta does this on its own (it turns on the MySQL clear-text plugin, and only with TLS). You do not set `allowCleartextPasswords`. `tls=false`, `tls=preferred` and `tls=skip-verify` are refused; left out, Comporta uses `tls=true`, which verifies the server's certificate.
 
 ### Redis: Azure Cache for Redis and Azure Managed Redis
 
@@ -161,7 +161,7 @@ In Comporta:
 | Connection string | Azure Cache for Redis: `rediss://mycache.redis.cache.windows.net:6380/0`. Azure Managed Redis: `rediss://<host name shown in the portal>:10000/0` |
 | **Object ID of the service principal** | the GUID from Enterprise applications |
 
-Redis on Azure only talks TLS, so the string must start with `rediss://` (two s). A plain `redis://` is refused. The Azure Cache for Redis port is `6380`; Azure Managed Redis uses `10000`.
+Redis on Azure only talks TLS, so the string must start with `rediss://` (two s). A plain `redis://` is refused, and so is `skip_verify=true`. The Azure Cache for Redis port is `6380`; Azure Managed Redis uses `10000`.
 
 The token lives for a limited time and Redis drops a connection whose token expires. Comporta sends a new `AUTH` with a fresh token about 4 minutes before the old one ends, so open connections keep working. You do nothing.
 
@@ -194,12 +194,12 @@ These appear next to the field, before anything reaches Azure.
 | Enter the tenant ID (a GUID) or the tenant domain | Tenant ID is neither a GUID nor a domain like `contoso.onmicrosoft.com`. |
 | Enter the application (client) ID: a GUID | Client ID must be a GUID. |
 | Choose how the app authenticates | Pick **Client secret** or **Certificate**. |
-| Enter the client secret, or the certificate PEM | The secret is empty. On edit you may leave it blank to keep the saved one, but only if the saved credential is the same kind. If you switch between secret and certificate, type the new one. |
+| Enter the client secret, or the certificate PEM | The secret is empty. On edit you may leave it blank to keep the saved one, but only if the saved credential is the same kind and the connection still goes to the same server (same type, host and port). If you switch between secret and certificate, or point the connection string at another server, type it again: Comporta never sends the saved one's tokens to a server it was not saved for. |
 | The certificate must be a PEM with the certificate and its unencrypted RSA private key | Not a valid PEM, key encrypted, key not RSA, or the key does not match the certificate. Rebuild it as in [step 1](#step-1-register-the-app-in-entra-id). |
 | Enter the database user created for the service principal | PostgreSQL and MySQL need the role or user. |
 | On Redis the user is the Object ID of the service principal: a GUID | You typed something that is not a GUID. Use the Object ID from Enterprise applications. |
 | leave the user and password out of the connection string | Remove `user:pass@` (or `user id=`, `password=`). The token is the password. |
-| Entra ID needs TLS | The string turns TLS off. Use `sslmode=require`, `tls=true`, `encrypt=true` or `rediss://`. |
+| Entra ID needs TLS with the server's certificate verified | The string turns TLS off, or skips the certificate check. Use `sslmode=verify-full`, `tls=true`, `encrypt=true` without `TrustServerCertificate`, or `rediss://` without `skip_verify`. See [below](#the-servers-certificate-must-be-verified). |
 
 ### Errors from Entra ID
 
@@ -227,6 +227,33 @@ Any other `AADSTS` code: search it in Microsoft's [error code list](https://lear
 
 If the AADSTS error is gone but the database still refuses, the token was fine and the problem is on the database side.
 
+### SQL Server outside Azure: `Login failed for user ''`
+
+A SQL Server that is not Azure SQL (in a container, a VM or on premises) does not take Entra ID tokens unless it is Azure Arc-enabled SQL Server 2022 or later with Entra authentication set up. Otherwise the login fails with an empty user name:
+
+```
+Login failed for user ''.
+```
+
+and the server's error log says why:
+
+```
+Login failed for user ''. Reason: Server is configured for Integrated authentication only.
+```
+
+The token never got checked: the server does not know Entra ID. Use Azure SQL Database or Azure SQL Managed Instance, or sign in with a password in the connection string.
+
+### The server's certificate must be verified
+
+With Entra ID the access token goes to the database as the password, and it is valid on every server of that type for up to an hour. So Comporta accepts TLS only when the server's certificate is checked: `sslmode=verify-full` on PostgreSQL, `tls=true` on MySQL, `encrypt=true` (or `strict`) without `TrustServerCertificate=true` on SQL Server, and `rediss://` without `skip_verify` on Redis. There is no switch to turn this off.
+
+Azure's servers present certificates from public CAs, which the Comporta image already trusts: nothing to do. A server with a certificate from a private CA (a test bed, a proxy, an internal PKI) needs that CA trusted:
+
+- **PostgreSQL:** add `sslrootcert=/path/to/ca.crt` to the connection string, with the file mounted in the container (`sslmode=verify-full&sslrootcert=/certs/ca.crt`).
+- **MySQL, SQL Server and Redis:** set `SSL_CERT_FILE=/path/to/ca-bundle.crt` in the container's environment, and mount the file. Go reads it **instead of** the system roots, so make it a bundle with your CA and the public roots (for example the image's `/etc/ssl/certs/ca-certificates.crt` with your CA appended) if Comporta also reaches Azure or other servers.
+
+Use the server's name, not its IP, in the connection string, so the name matches the certificate.
+
 ## Sovereign and private clouds
 
 Comporta uses the Azure public cloud (`login.microsoftonline.com`). For Azure US Government, Azure China (21Vianet) or another cloud, set the authority host in the container's environment, as the Azure SDK does:
@@ -253,6 +280,7 @@ Note that the token scopes and the database host names in the table above are th
 - The API **never returns** it. The form only learns that one is saved (**Saved: leave blank to keep it.**).
 - The **audit log** of admin changes shows `entra.secret: replaced` or `removed`, never the value. Changes of tenant, client ID, credential kind and user name are listed with their old and new values.
 - Tokens stay in memory. They are not written to disk or the audit log.
+- A saved secret **stays with its server**. Changing the connection's type, host or port (or adding a fallback host) needs the secret typed again, on save and on **Test**: an access token works on every server of its kind, so Comporta never fetches one for a server the secret was not saved for. A **Test** that signs in with the saved secret is written to the audit log as `connection.test_saved_entra_secret`, with where it went and the result, never the secret.
 - Give the database user **only the grants it needs**. Comporta's permissions are the gateway; the database user is the last line of defense. Create the app's user with read-only roles, and add write roles only if you turn those permissions on.
 - Prefer a **certificate** over a secret when you can: a secret is a password that travels in more places. Either way, rotate before the expiry date: edit the connection and type the new value.
 - Use one app registration per Comporta installation, so you can revoke one without touching the others.

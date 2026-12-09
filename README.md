@@ -115,7 +115,7 @@ Every driver is pure Go, which keeps the image small and free of native librarie
 
 ### Microsoft Entra ID
 
-PostgreSQL, SQL Server, MySQL and Redis on Azure can sign in with a **Microsoft Entra ID service principal** (an app registration with a client secret or a certificate) instead of a password. Choose *Microsoft Entra ID (service principal)* in the connection form and type the tenant ID, the client ID and the secret. Comporta gets short-lived tokens, renews them, and requires TLS. The secret is encrypted like the connection strings and is never shown again. Setup for each database, troubleshooting and sovereign clouds: [docs/ENTRA.md](docs/ENTRA.md).
+PostgreSQL, SQL Server, MySQL and Redis on Azure can sign in with a **Microsoft Entra ID service principal** (an app registration with a client secret or a certificate) instead of a password. Choose *Microsoft Entra ID (service principal)* in the connection form and type the tenant ID, the client ID and the secret. Comporta gets short-lived tokens, renews them, and requires TLS with the server's certificate verified. The secret is encrypted like the connection strings and is never shown again. Setup for each database, troubleshooting and sovereign clouds: [docs/ENTRA.md](docs/ENTRA.md).
 
 ## Connecting AI clients
 

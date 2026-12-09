@@ -115,7 +115,7 @@ Todos os drivers são Go puro, o que mantém a imagem pequena e sem bibliotecas 
 
 ### Microsoft Entra ID
 
-PostgreSQL, SQL Server, MySQL e Redis na Azure podem entrar com um **service principal do Microsoft Entra ID** (um registro de app com client secret ou certificado) no lugar da senha. No formulário da conexão, escolha *Microsoft Entra ID (service principal)* e informe o tenant ID, o client ID e o segredo. O Comporta obtém tokens de curta duração, renova e exige TLS. O segredo é criptografado como as connection strings e nunca é mostrado de novo. Configuração de cada banco, solução de problemas e nuvens soberanas (o guia está em inglês): [docs/ENTRA.md](docs/ENTRA.md).
+PostgreSQL, SQL Server, MySQL e Redis na Azure podem entrar com um **service principal do Microsoft Entra ID** (um registro de app com client secret ou certificado) no lugar da senha. No formulário da conexão, escolha *Microsoft Entra ID (service principal)* e informe o tenant ID, o client ID e o segredo. O Comporta obtém tokens de curta duração, renova e exige TLS com o certificado do servidor verificado. O segredo é criptografado como as connection strings e nunca é mostrado de novo. Configuração de cada banco, solução de problemas e nuvens soberanas (o guia está em inglês): [docs/ENTRA.md](docs/ENTRA.md).
 
 ## Conectar clientes de IA
 
