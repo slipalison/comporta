@@ -3,7 +3,6 @@ package entramock
 import (
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha1" // #nosec G505 -- x5t is defined as the SHA-1 thumbprint (RFC 7515); used only to match it
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -72,12 +71,11 @@ func newCertificate(commonName string, dnsNames []string, ips []net.IP) (Certifi
 	}, nil
 }
 
-// thumbprints returns the SHA-256 (x5t#S256) and SHA-1 (x5t) digests of the
-// certificate, the values a client assertion's header names it by.
-func thumbprints(cert *x509.Certificate) (s256, s1 []byte) {
-	a := sha256.Sum256(cert.Raw)
-	b := sha1.Sum(cert.Raw) // #nosec G401 -- see the import
-	return a[:], b[:]
+// thumbprint is the SHA-256 digest of the certificate (x5t#S256), the value
+// MSAL names it by in a client assertion's header.
+func thumbprint(cert *x509.Certificate) []byte {
+	sum := sha256.Sum256(cert.Raw)
+	return sum[:]
 }
 
 // NewServerCertificate generates a self-signed certificate valid for the

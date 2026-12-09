@@ -147,35 +147,77 @@ func TestCertificateCredential(t *testing.T) {
 	if _, err := getToken(t, cred2, "https://database.windows.net/.default"); err == nil || !strings.Contains(err.Error(), "AADSTS700027") {
 		t.Fatalf("unregistered certificate: %v", err)
 	}
-	// azidentity refuses a certificate with someone else's key, so the
-	// signature check is exercised with hand-made assertions.
+}
+
+// azidentity refuses a certificate with someone else's key, so the
+// assertion checks are exercised with hand-made assertions. Only what MSAL
+// sends to an Entra authority passes: PS256 and x5t#S256.
+func TestAssertionChecks(t *testing.T) {
+	c, err := NewCertificate("comporta-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _ := NewCertificate("other")
 	endpoint := "https://login.example/t/oauth2/v2.0/token"
 	now := time.Now().Unix()
-	claims := map[string]any{"aud": endpoint, "iss": clientID, "sub": clientID, "exp": now + 600, "nbf": now, "jti": "1"}
-	s256, _ := thumbprints(c.Cert)
-	x5t := base64.StdEncoding.EncodeToString(s256)
-	if f, d := verifyAssertion(sign(t, c.Key, x5t, claims), c.Cert, clientID, endpoint); f != nil {
-		t.Fatalf("valid assertion refused: %s", d)
+	x5t := base64.StdEncoding.EncodeToString(thumbprint(c.Cert))
+	valid := func() map[string]any {
+		return map[string]any{"aud": endpoint, "iss": clientID, "sub": clientID, "exp": now + 600, "nbf": now, "jti": "1"}
 	}
-	if f, d := verifyAssertion(sign(t, other.Key, x5t, claims), c.Cert, clientID, endpoint); f == nil || d != "Invalid signature." {
-		t.Fatalf("forged signature: %v %s", f, d)
+	with := func(k string, v any) map[string]any { m := valid(); m[k] = v; return m }
+	ps256 := func(key *rsa.PrivateKey, claims map[string]any) string {
+		return sign(t, key, map[string]string{"alg": "PS256", "typ": "JWT", "x5t#S256": x5t}, claims)
 	}
-	claims["aud"] = "https://elsewhere/token"
-	if f, _ := verifyAssertion(sign(t, c.Key, x5t, claims), c.Cert, clientID, endpoint); f == nil {
-		t.Fatal("wrong audience accepted")
+	cases := []struct {
+		name, jwt string
+		code      int // 0: accepted
+		detail    string
+	}{
+		{"valid", ps256(c.Key, valid()), 0, ""},
+		{"forged signature", ps256(other.Key, valid()), 700027, "Invalid signature."},
+		{"wrong audience", ps256(c.Key, with("aud", "https://elsewhere/token")), 700027, ""},
+		{"expired", ps256(c.Key, with("exp", now-3600)), 700024, ""},
+		{"wrong issuer", ps256(c.Key, with("iss", "someone-else")), 700021, ""},
+		{"RS256", signRS256(t, c.Key, map[string]string{"alg": "RS256", "typ": "JWT", "x5t#S256": x5t}, valid()), 700027, `Unsupported algorithm "RS256".`},
+		{"SHA-1 x5t only", sign(t, c.Key, map[string]string{"alg": "PS256", "typ": "JWT", "x5t": x5t}, valid()), 700027, "The header has no x5t#S256."},
 	}
-	claims["aud"], claims["exp"] = endpoint, now-3600
-	if f, _ := verifyAssertion(sign(t, c.Key, x5t, claims), c.Cert, clientID, endpoint); f == nil || f.Code != 700024 {
-		t.Fatalf("expired assertion: %v", f)
-	}
-	claims["exp"], claims["iss"] = now+600, "someone-else"
-	if f, _ := verifyAssertion(sign(t, c.Key, x5t, claims), c.Cert, clientID, endpoint); f == nil || f.Code != 700021 {
-		t.Fatalf("wrong issuer: %v", f)
+	for _, tc := range cases {
+		f, d := verifyAssertion(tc.jwt, c.Cert, clientID, endpoint)
+		switch {
+		case tc.code == 0 && f != nil:
+			t.Errorf("%s: refused: %s", tc.name, d)
+		case tc.code != 0 && (f == nil || f.Code != tc.code || (tc.detail != "" && d != tc.detail)):
+			t.Errorf("%s: %v %q, want %d %q", tc.name, f, d, tc.code, tc.detail)
+		}
 	}
 }
 
-// sign makes a PS256 client assertion with the given thumbprint header.
-func sign(t *testing.T, key *rsa.PrivateKey, x5t string, claims map[string]any) string {
+// sign makes a PS256 client assertion with the given header.
+func sign(t *testing.T, key *rsa.PrivateKey, header map[string]string, claims map[string]any) string {
+	t.Helper()
+	signing := encodeJWT(t, header, claims)
+	digest := sha256.Sum256([]byte(signing))
+	sig, err := rsa.SignPSS(rand.Reader, key, crypto.SHA256, digest[:], &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signing + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+// signRS256 makes the RS256 assertion MSAL sends only to ADFS and dSTS,
+// which the mock must refuse.
+func signRS256(t *testing.T, key *rsa.PrivateKey, header map[string]string, claims map[string]any) string {
+	t.Helper()
+	signing := encodeJWT(t, header, claims)
+	digest := sha256.Sum256([]byte(signing))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signing + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func encodeJWT(t *testing.T, header map[string]string, claims map[string]any) string {
 	t.Helper()
 	enc := func(v any) string {
 		b, err := json.Marshal(v)
@@ -184,13 +226,7 @@ func sign(t *testing.T, key *rsa.PrivateKey, x5t string, claims map[string]any) 
 		}
 		return base64.RawURLEncoding.EncodeToString(b)
 	}
-	signing := enc(map[string]string{"alg": "PS256", "typ": "JWT", "x5t#S256": x5t}) + "." + enc(claims)
-	digest := sha256.Sum256([]byte(signing))
-	sig, err := rsa.SignPSS(rand.Reader, key, crypto.SHA256, digest[:], &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return signing + "." + base64.RawURLEncoding.EncodeToString(sig)
+	return enc(header) + "." + enc(claims)
 }
 
 func TestChecksAndFailureMode(t *testing.T) {

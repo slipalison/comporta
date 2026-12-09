@@ -92,6 +92,9 @@ type Request struct {
 	Error      string // AADSTS code on failure, e.g. "AADSTS7000215"
 }
 
+// httpsScheme starts the URLs the mock hands out: MSAL takes only https.
+const httpsScheme = "https://"
+
 // Server is a running mock. All methods are safe for concurrent use.
 type Server struct {
 	srv  *httptest.Server
@@ -287,7 +290,7 @@ func (m *Server) instanceDiscovery(w http.ResponseWriter, r *http.Request) {
 	tenant, _, _ := strings.Cut(strings.TrimPrefix(authz.Path, "/"), "/")
 	host := authz.Host
 	writeJSON(w, http.StatusOK, map[string]any{
-		"tenant_discovery_endpoint": "https://" + host + "/" + tenant + "/v2.0/.well-known/openid-configuration",
+		"tenant_discovery_endpoint": httpsScheme + host + "/" + tenant + "/v2.0/.well-known/openid-configuration",
 		"api-version":               "1.1",
 		"metadata": []map[string]any{{
 			"preferred_network": host, "preferred_cache": host, "aliases": []string{host},
@@ -302,12 +305,12 @@ func (m *Server) openIDConfiguration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.log(Request{Method: r.Method, Path: r.URL.Path, Tenant: tenant, Status: http.StatusOK})
-	base := "https://" + r.Host + "/" + tenant
+	base := httpsScheme + r.Host + "/" + tenant
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token_endpoint":                        base + "/oauth2/v2.0/token",
 		"authorization_endpoint":                base + "/oauth2/v2.0/authorize",
 		"issuer":                                base + "/v2.0",
-		"jwks_uri":                              "https://" + r.Host + "/" + tenant + "/discovery/v2.0/keys",
+		"jwks_uri":                              base + "/discovery/v2.0/keys",
 		"token_endpoint_auth_methods_supported": []string{"client_secret_post", "private_key_jwt", "client_secret_basic"},
 		"response_types_supported":              []string{"code", "id_token", "code id_token", "id_token token"},
 		"tenant_region_scope":                   "SA",
@@ -420,7 +423,7 @@ func (m *Server) token(w http.ResponseWriter, r *http.Request) {
 			m.fail(w, req, ErrBadAssertion, "No certificate is registered for the application.")
 			return
 		}
-		endpoint := "https://" + r.Host + r.URL.Path
+		endpoint := httpsScheme + r.Host + r.URL.Path
 		if f, detail := verifyAssertion(r.PostForm.Get("client_assertion"), cert, req.ClientID, endpoint); f != nil {
 			m.fail(w, req, *f, detail)
 			return
@@ -445,46 +448,56 @@ func (m *Server) token(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// assertionHeader and assertionClaims are the parts of a client assertion
+// Entra checks.
+type assertionHeader struct {
+	Alg     string `json:"alg"`
+	X5tS256 string `json:"x5t#S256"`
+}
+
+type assertionClaims struct {
+	Aud string `json:"aud"`
+	Iss string `json:"iss"`
+	Sub string `json:"sub"`
+	Exp int64  `json:"exp"`
+	Nbf int64  `json:"nbf"`
+	Jti string `json:"jti"`
+}
+
 // verifyAssertion checks a client assertion the way Entra does for a
-// certificate credential: the header names the registered certificate by
-// thumbprint, the signature verifies with its public key, and the claims are
-// for this client and this token endpoint, within their validity.
+// certificate credential, as MSAL signs it for an Entra authority: PS256,
+// the header naming the registered certificate by its SHA-256 thumbprint
+// (x5t#S256), and claims for this client and this token endpoint, within
+// their validity. (MSAL uses RS256 with the SHA-1 x5t only for ADFS and
+// dSTS, which the mock does not stand in for.)
 func verifyAssertion(jwt string, cert *x509.Certificate, clientID, endpoint string) (*Failure, string) {
 	parts := strings.Split(jwt, ".")
 	if len(parts) != 3 {
 		return &ErrBadAssertion, "The assertion is not a JWS."
 	}
-	var header struct {
-		Alg     string `json:"alg"`
-		X5t     string `json:"x5t"`
-		X5tS256 string `json:"x5t#S256"`
-	}
-	var claims struct {
-		Aud string `json:"aud"`
-		Iss string `json:"iss"`
-		Sub string `json:"sub"`
-		Exp int64  `json:"exp"`
-		Nbf int64  `json:"nbf"`
-		Jti string `json:"jti"`
-	}
+	var header assertionHeader
+	var claims assertionClaims
 	if err := decodeSegment(parts[0], &header); err != nil {
 		return &ErrBadAssertion, "The header cannot be read."
 	}
 	if err := decodeSegment(parts[1], &claims); err != nil {
 		return &ErrBadAssertion, "The claims cannot be read."
 	}
-	s256, s1 := thumbprints(cert)
-	switch {
-	case header.X5tS256 != "":
-		if !sameThumbprint(header.X5tS256, s256) {
-			return &ErrBadAssertion, "The key was not found (x5t#S256 does not match a registered certificate)."
-		}
-	case header.X5t != "":
-		if !sameThumbprint(header.X5t, s1) {
-			return &ErrBadAssertion, "The key was not found (x5t does not match a registered certificate)."
-		}
-	default:
-		return &ErrBadAssertion, "The header has no x5t or x5t#S256."
+	if f, d := verifySignature(header, parts, cert); f != nil {
+		return f, d
+	}
+	return verifyClaims(claims, clientID, endpoint)
+}
+
+func verifySignature(header assertionHeader, parts []string, cert *x509.Certificate) (*Failure, string) {
+	if header.X5tS256 == "" {
+		return &ErrBadAssertion, "The header has no x5t#S256."
+	}
+	if !sameThumbprint(header.X5tS256, thumbprint(cert)) {
+		return &ErrBadAssertion, "The key was not found (x5t#S256 does not match a registered certificate)."
+	}
+	if header.Alg != "PS256" {
+		return &ErrBadAssertion, fmt.Sprintf("Unsupported algorithm %q.", header.Alg)
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
@@ -492,17 +505,13 @@ func verifyAssertion(jwt string, cert *x509.Certificate, clientID, endpoint stri
 	}
 	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
 	pub := cert.PublicKey.(*rsa.PublicKey)
-	switch header.Alg {
-	case "PS256":
-		err = rsa.VerifyPSS(pub, crypto.SHA256, digest[:], sig, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthAuto})
-	case "RS256":
-		err = rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sig)
-	default:
-		return &ErrBadAssertion, fmt.Sprintf("Unsupported algorithm %q.", header.Alg)
-	}
-	if err != nil {
+	if rsa.VerifyPSS(pub, crypto.SHA256, digest[:], sig, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthAuto}) != nil {
 		return &ErrBadAssertion, "Invalid signature."
 	}
+	return nil, ""
+}
+
+func verifyClaims(claims assertionClaims, clientID, endpoint string) (*Failure, string) {
 	now := time.Now().Unix()
 	const skew = 300
 	switch {
