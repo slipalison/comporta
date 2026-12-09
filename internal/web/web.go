@@ -216,6 +216,15 @@ var (
 	domainRe  = regexp.MustCompile(`^(?i)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
 )
 
+// Form fields the validation errors point at (fieldError.Field), as the UI
+// names them (FIELDS in static/app.js).
+const (
+	fieldAuth          = "auth"
+	fieldDSN           = "dsn"
+	fieldEntraSecret   = "entra.secret"
+	fieldEntraUsername = "entra.username"
+)
+
 // fieldError is a validation error the UI shows next to one form field.
 type fieldError struct {
 	Field  string
@@ -249,7 +258,7 @@ func (s *Server) apply(in connInput, c *model.Connection) error {
 		c.DSN = in.DSN
 	}
 	if c.DSN == "" {
-		return &fieldError{Field: "dsn", Code: "dsn_required", Msg: "enter the connection string, e.g. " + t.Info().DSNExample,
+		return &fieldError{Field: fieldDSN, Code: "dsn_required", Msg: "enter the connection string, e.g. " + t.Info().DSNExample,
 			Params: map[string]string{"example": t.Info().DSNExample}}
 	}
 	if in.MaxRows <= 0 {
@@ -284,27 +293,27 @@ func (s *Server) validateDSN(c model.Connection) error {
 	example := map[string]string{"example": info.EntraDSNExample}
 	switch {
 	case errors.Is(err, db.ErrEntraDSNPassword):
-		return &fieldError{Field: "dsn", Code: "entra_dsn_password", Params: example,
+		return &fieldError{Field: fieldDSN, Code: "entra_dsn_password", Params: example,
 			Msg: "with Entra ID leave the user and password out of the connection string (the token is the password), e.g. " + info.EntraDSNExample}
 	case errors.Is(err, db.ErrEntraTLS):
-		return &fieldError{Field: "dsn", Code: "entra_tls", Params: example,
+		return &fieldError{Field: fieldDSN, Code: "entra_tls", Params: example,
 			Msg: err.Error() + "; e.g. " + info.EntraDSNExample}
 	case errors.Is(err, db.ErrEntraUsername):
 		msg := "enter the database user created for the service principal"
 		if c.Type == model.Redis {
 			msg = "enter the Object ID of the service principal (Enterprise applications in the Entra admin center)"
 		}
-		return &fieldError{Field: "entra.username", Code: "entra_username_required", Msg: msg}
+		return &fieldError{Field: fieldEntraUsername, Code: "entra_username_required", Msg: msg}
 	case errors.Is(err, db.ErrEntraObjectID):
-		return &fieldError{Field: "entra.username", Code: "entra_object_id",
+		return &fieldError{Field: fieldEntraUsername, Code: "entra_object_id",
 			Msg: "on Redis the user is the Object ID of the service principal: a GUID"}
 	case errors.Is(err, db.ErrEntraCertificate):
-		return &fieldError{Field: "entra.secret", Code: "entra_certificate", Msg: err.Error()}
+		return &fieldError{Field: fieldEntraSecret, Code: "entra_certificate", Msg: err.Error()}
 	case errors.Is(err, db.ErrEntraUnsupported):
-		return &fieldError{Field: "auth", Code: "entra_unsupported", Msg: fmt.Sprintf("%s does not support Entra ID sign-in", info.Label),
+		return &fieldError{Field: fieldAuth, Code: "entra_unsupported", Msg: fmt.Sprintf("%s does not support Entra ID sign-in", info.Label),
 			Params: map[string]string{"type": info.Label}}
 	}
-	return &fieldError{Field: "dsn", Code: "dsn_invalid", Msg: fmt.Sprintf("invalid connection string for %s: %v", info.Label, err),
+	return &fieldError{Field: fieldDSN, Code: "dsn_invalid", Msg: fmt.Sprintf("invalid connection string for %s: %v", info.Label, err),
 		Params: map[string]string{"type": info.Label, "detail": err.Error()}}
 }
 
@@ -328,50 +337,19 @@ func applyAuth(auth *string, in *entraInput, t model.DBType, saved model.Connect
 		return nil
 	case model.AuthEntra:
 	default:
-		return &fieldError{Field: "auth", Code: "entra_unsupported", Msg: fmt.Sprintf("unknown sign-in method %q: use \"\" (in the connection string) or \"entra\"", *auth),
+		return &fieldError{Field: fieldAuth, Code: "entra_unsupported", Msg: fmt.Sprintf("unknown sign-in method %q: use \"\" (in the connection string) or \"entra\"", *auth),
 			Params: map[string]string{"type": t.Info().Label}}
 	}
 	if !t.SupportsEntra() {
-		return &fieldError{Field: "auth", Code: "entra_unsupported", Msg: fmt.Sprintf("%s does not support Entra ID sign-in", t.Info().Label),
+		return &fieldError{Field: fieldAuth, Code: "entra_unsupported", Msg: fmt.Sprintf("%s does not support Entra ID sign-in", t.Info().Label),
 			Params: map[string]string{"type": t.Info().Label}}
 	}
-	if in == nil {
-		in = &entraInput{}
+	e, err := entraFromInput(in)
+	if err != nil {
+		return err
 	}
-	e := &model.Entra{
-		TenantID:   strings.TrimSpace(in.TenantID),
-		ClientID:   strings.TrimSpace(in.ClientID),
-		Credential: strings.TrimSpace(in.Credential),
-		Secret:     strings.TrimSpace(in.Secret),
-		Username:   strings.TrimSpace(in.Username),
-	}
-	if !guidRe.MatchString(e.TenantID) && !domainRe.MatchString(e.TenantID) {
-		return &fieldError{Field: "entra.tenant_id", Code: "entra_tenant",
-			Msg: "enter the tenant ID (a GUID) or the tenant domain, e.g. contoso.onmicrosoft.com"}
-	}
-	if !guidRe.MatchString(e.ClientID) {
-		return &fieldError{Field: "entra.client_id", Code: "entra_client_id",
-			Msg: "enter the application (client) ID of the app registration: a GUID"}
-	}
-	if e.Credential != model.EntraSecret && e.Credential != model.EntraCertificate {
-		return &fieldError{Field: "entra.credential", Code: "entra_credential",
-			Msg: `choose how the app authenticates: "secret" or "certificate"`}
-	}
-	if e.Secret == "" {
-		old := saved.Entra
-		if saved.Auth != model.AuthEntra || old == nil || old.Credential != e.Credential || old.Secret == "" {
-			return &fieldError{Field: "entra.secret", Code: "entra_secret_required",
-				Msg: "enter the client secret, or the certificate PEM with its private key"}
-		}
-		if !db.SameEntraServer(saved.Type, saved.DSN, t, c.DSN) {
-			return errSecretAgain()
-		}
-		e.Secret = old.Secret
-	}
-	if e.Credential == model.EntraCertificate {
-		if err := db.CheckEntraCertificate(e.Secret); err != nil {
-			return &fieldError{Field: "entra.secret", Code: "entra_certificate", Msg: err.Error()}
-		}
+	if err := entraSecret(e, t, saved, c.DSN); err != nil {
+		return err
 	}
 	if t == model.SQLServer {
 		e.Username = "" // the identity comes from the token
@@ -382,8 +360,58 @@ func applyAuth(auth *string, in *entraInput, t model.DBType, saved model.Connect
 	return nil
 }
 
+// entraFromInput trims the service principal the form sent and checks its
+// IDs and credential kind.
+func entraFromInput(in *entraInput) (*model.Entra, error) {
+	if in == nil {
+		in = &entraInput{}
+	}
+	e := &model.Entra{
+		TenantID:   strings.TrimSpace(in.TenantID),
+		ClientID:   strings.TrimSpace(in.ClientID),
+		Credential: strings.TrimSpace(in.Credential),
+		Secret:     strings.TrimSpace(in.Secret),
+		Username:   strings.TrimSpace(in.Username),
+	}
+	switch {
+	case !guidRe.MatchString(e.TenantID) && !domainRe.MatchString(e.TenantID):
+		return nil, &fieldError{Field: "entra.tenant_id", Code: "entra_tenant",
+			Msg: "enter the tenant ID (a GUID) or the tenant domain, e.g. contoso.onmicrosoft.com"}
+	case !guidRe.MatchString(e.ClientID):
+		return nil, &fieldError{Field: "entra.client_id", Code: "entra_client_id",
+			Msg: "enter the application (client) ID of the app registration: a GUID"}
+	case e.Credential != model.EntraSecret && e.Credential != model.EntraCertificate:
+		return nil, &fieldError{Field: "entra.credential", Code: "entra_credential",
+			Msg: `choose how the app authenticates: "secret" or "certificate"`}
+	}
+	return e, nil
+}
+
+// entraSecret fills a blank secret with the saved one, when the saved
+// connection used the same credential kind on the same server (of type t,
+// at dsn), and checks a certificate.
+func entraSecret(e *model.Entra, t model.DBType, saved model.Connection, dsn string) error {
+	if e.Secret == "" {
+		old := saved.Entra
+		if saved.Auth != model.AuthEntra || old == nil || old.Credential != e.Credential || old.Secret == "" {
+			return &fieldError{Field: fieldEntraSecret, Code: "entra_secret_required",
+				Msg: "enter the client secret, or the certificate PEM with its private key"}
+		}
+		if !db.SameEntraServer(saved.Type, saved.DSN, t, dsn) {
+			return errSecretAgain()
+		}
+		e.Secret = old.Secret
+	}
+	if e.Credential == model.EntraCertificate {
+		if err := db.CheckEntraCertificate(e.Secret); err != nil {
+			return &fieldError{Field: fieldEntraSecret, Code: "entra_certificate", Msg: err.Error()}
+		}
+	}
+	return nil
+}
+
 func errSecretAgain() error {
-	return &fieldError{Field: "entra.secret", Code: "entra_secret_required",
+	return &fieldError{Field: fieldEntraSecret, Code: "entra_secret_required",
 		Msg: "the connection now goes to another server: enter the client secret, or the certificate PEM, again"}
 }
 
@@ -541,7 +569,7 @@ func diff(a, b model.Connection) string {
 	add("entra.tenant_id", ea.TenantID, eb.TenantID)
 	add("entra.client_id", ea.ClientID, eb.ClientID)
 	add("entra.credential", ea.Credential, eb.Credential)
-	add("entra.username", ea.Username, eb.Username)
+	add(fieldEntraUsername, ea.Username, eb.Username)
 	if ea.Secret != eb.Secret {
 		if eb.Secret == "" {
 			ch = append(ch, "entra.secret: removed")

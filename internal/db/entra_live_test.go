@@ -105,25 +105,7 @@ func TestLiveEntraPostgres(t *testing.T) {
 	}
 	assertScopes(t, m, scopeOSSRDBMS)
 
-	t.Run("certificate credential", func(t *testing.T) {
-		cert, err := entramock.NewCertificate("comporta-live")
-		if err != nil {
-			t.Fatal(err)
-		}
-		const certClient = "33333333-2222-3333-4444-555555555555"
-		if err := m.AllowCertificate(certClient, cert.CertPEM); err != nil {
-			t.Fatal(err)
-		}
-		e := &model.Entra{TenantID: testTenant, ClientID: certClient, Credential: model.EntraCertificate, Secret: cert.PEM(), Username: user}
-		if err := r.Test(ctxTimeout(t), entraConn(model.Postgres, dsn, e)); err != nil {
-			t.Fatalf("Test with the certificate: %v", err)
-		}
-		last := m.Requests()[len(m.Requests())-1]
-		if last.ClientID != certClient || last.Credential != "certificate" || last.Status != 200 {
-			t.Fatalf("the mock saw %+v", last)
-		}
-	})
-
+	t.Run("certificate credential", func(t *testing.T) { livePostgresCertificate(t, m, r, dsn, user) })
 	t.Run("token the server does not accept", func(t *testing.T) {
 		bad := liveMock(t, "eyJ0eXAiOiJKV1QifQ.not-this-role.s1gn")
 		err := mockRegistry(t, bad).Test(ctxTimeout(t), c)
@@ -131,35 +113,56 @@ func TestLiveEntraPostgres(t *testing.T) {
 			t.Fatalf("want the server's refusal, got %v", err)
 		}
 	})
+	t.Run("Entra refuses the secret", func(t *testing.T) { liveEntraRefuses(t, m, c) })
+	t.Run("wrong scope", func(t *testing.T) { liveWrongScope(t, r, c) })
+}
 
-	t.Run("Entra refuses the secret", func(t *testing.T) {
-		m.Fail(&entramock.ErrInvalidSecret)
-		defer m.Fail(nil)
-		err := mockRegistry(t, m).Test(ctxTimeout(t), c)
-		var te *EntraTokenError
-		if !errors.As(err, &te) || !strings.Contains(err.Error(), "AADSTS7000215: Invalid client secret provided.") || strings.Contains(err.Error(), "\n") {
-			t.Fatalf("want a one-line AADSTS error, got %q", err)
-		}
-	})
+func livePostgresCertificate(t *testing.T, m *entramock.Server, r *Registry, dsn, user string) {
+	cert, err := entramock.NewCertificate("comporta-live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const certClient = "33333333-2222-3333-4444-555555555555"
+	if err := m.AllowCertificate(certClient, cert.CertPEM); err != nil {
+		t.Fatal(err)
+	}
+	e := &model.Entra{TenantID: testTenant, ClientID: certClient, Credential: model.EntraCertificate, Secret: cert.PEM(), Username: user}
+	if err := r.Test(ctxTimeout(t), entraConn(model.Postgres, dsn, e)); err != nil {
+		t.Fatalf("Test with the certificate: %v", err)
+	}
+	last := m.Requests()[len(m.Requests())-1]
+	if last.ClientID != certClient || last.Credential != "certificate" || last.Status != 200 {
+		t.Fatalf("the mock saw %+v", last)
+	}
+}
 
-	t.Run("wrong scope", func(t *testing.T) {
-		// What Comporta asks for is checked above; this shows the mock
-		// would refuse anything else, so a passing test means the scope
-		// was right.
-		tok, err := r.entraToken(c)
-		if err != nil {
-			t.Fatal(err)
+func liveEntraRefuses(t *testing.T, m *entramock.Server, c model.Connection) {
+	m.Fail(&entramock.ErrInvalidSecret)
+	defer m.Fail(nil)
+	err := mockRegistry(t, m).Test(ctxTimeout(t), c)
+	var te *EntraTokenError
+	if !errors.As(err, &te) || !strings.Contains(err.Error(), "AADSTS7000215: Invalid client secret provided.") || strings.Contains(err.Error(), "\n") {
+		t.Fatalf("want a one-line AADSTS error, got %q", err)
+	}
+}
+
+// liveWrongScope: what Comporta asks for is checked by the caller; this
+// shows the mock would refuse anything else, so a passing test means the
+// scope was right.
+func liveWrongScope(t *testing.T, r *Registry, c model.Connection) {
+	tok, err := r.entraToken(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for scope, code := range map[string]string{
+		"https://ossrdbms-aad.database.windows.net": "AADSTS1002012",
+		"https://management.azure.com/.default":     "AADSTS500011",
+	} {
+		_, err := tok.cred.GetToken(ctxTimeout(t), policy.TokenRequestOptions{Scopes: []string{scope}})
+		if err == nil || !strings.Contains(entraError(err).Error(), code) {
+			t.Errorf("%s: want %s, got %v", scope, code, err)
 		}
-		for scope, code := range map[string]string{
-			"https://ossrdbms-aad.database.windows.net": "AADSTS1002012",
-			"https://management.azure.com/.default":     "AADSTS500011",
-		} {
-			_, err := tok.cred.GetToken(ctxTimeout(t), policy.TokenRequestOptions{Scopes: []string{scope}})
-			if err == nil || !strings.Contains(entraError(err).Error(), code) {
-				t.Errorf("%s: want %s, got %v", scope, code, err)
-			}
-		}
-	})
+	}
 }
 
 // MySQL 8.4: a caching_sha2_password user whose password is the token, TLS
@@ -279,20 +282,7 @@ func TestLiveEntraRedis(t *testing.T) {
 	dsn, env := liveEntraEnv(t, "COMPORTA_TEST_ENTRA_REDIS", "COMPORTA_TEST_ENTRA_REDIS_ADMIN", "COMPORTA_TEST_ENTRA_OBJECT_ID",
 		"COMPORTA_TEST_ENTRA_REDIS_TOKEN1", "COMPORTA_TEST_ENTRA_REDIS_TOKEN2")
 	oid, tok1, tok2 := env["COMPORTA_TEST_ENTRA_OBJECT_ID"], env["COMPORTA_TEST_ENTRA_REDIS_TOKEN1"], env["COMPORTA_TEST_ENTRA_REDIS_TOKEN2"]
-	adminOpts, err := redis.ParseURL(env["COMPORTA_TEST_ENTRA_REDIS_ADMIN"])
-	if err != nil {
-		t.Fatal(err)
-	}
-	admin := redis.NewClient(adminOpts)
-	t.Cleanup(func() { _ = admin.Close() })
-	// Both tokens valid at the start, and again at the end for the next run.
-	restore := func() {
-		if err := admin.Do(context.Background(), "ACL", "SETUSER", oid, "on", ">"+tok1, ">"+tok2).Err(); err != nil {
-			t.Errorf("restoring the ACL: %v", err)
-		}
-	}
-	restore()
-	t.Cleanup(restore)
+	admin, adminOpts := liveRedisAdmin(t, env["COMPORTA_TEST_ENTRA_REDIS_ADMIN"], oid, tok1, tok2)
 
 	m := newMock(t)
 	// 20 s: inside MSAL's 5-minute window, so every refresh fetches a new
@@ -317,6 +307,51 @@ func TestLiveEntraRedis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	id := liveRedisSignedIn(t, client, m, oid)
+
+	// Token 1 stops being accepted.
+	liveRedisRevoke(t, admin, adminOpts, oid, tok1)
+	after := liveRedisReauth(t, admin, client, m, id)
+
+	// Control: a re-auth with a token Redis does not know shows up in the
+	// same counters, so the check above would have caught a wrong token.
+	revoked.Store(true)
+	waitLong(t, "the refused re-auth", 45*time.Second, func() bool {
+		_ = client.Get(ctxTimeout(t), "user:1").Err()
+		return readRedisStats(t, admin).denied > after.denied
+	})
+
+	t.Run("token not in the ACL", func(t *testing.T) {
+		bad := liveMock(t, "eyJ0eXAiOiJKV1QifQ.unknown.s1gn")
+		err := mockRegistry(t, bad).Test(ctxTimeout(t), c)
+		if err == nil || !strings.Contains(err.Error(), "WRONGPASS invalid username-password pair") {
+			t.Fatalf("want Redis's refusal, got %v", err)
+		}
+	})
+}
+
+// liveRedisAdmin connects as the admin and makes both tokens valid, at the
+// start and again at the end for the next run.
+func liveRedisAdmin(t *testing.T, adminURL, oid, tok1, tok2 string) (*redis.Client, *redis.Options) {
+	adminOpts, err := redis.ParseURL(adminURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := redis.NewClient(adminOpts)
+	t.Cleanup(func() { _ = admin.Close() })
+	restore := func() {
+		if err := admin.Do(context.Background(), "ACL", "SETUSER", oid, "on", ">"+tok1, ">"+tok2).Err(); err != nil {
+			t.Errorf("restoring the ACL: %v", err)
+		}
+	}
+	restore()
+	t.Cleanup(restore)
+	return admin, adminOpts
+}
+
+// liveRedisSignedIn checks the first sign-in (the Object ID, token 1, the
+// Redis scope) and returns the connection's client id.
+func liveRedisSignedIn(t *testing.T, client *redis.Client, m *entramock.Server, oid string) int64 {
 	ctx := ctxTimeout(t)
 	if who, err := client.Do(ctx, "ACL", "WHOAMI").Text(); err != nil || who != oid {
 		t.Fatalf("ACL WHOAMI: %q %v", who, err)
@@ -329,18 +364,28 @@ func TestLiveEntraRedis(t *testing.T) {
 		t.Fatalf("the first connection should have used token 1; issued %d", m.Issued())
 	}
 	assertScopes(t, m, scopeRedis)
+	return id
+}
 
-	// Token 1 stops being accepted.
+// liveRedisRevoke removes token 1 from the ACL and checks a new sign-in
+// with it is refused.
+func liveRedisRevoke(t *testing.T, admin *redis.Client, adminOpts *redis.Options, oid, tok1 string) {
+	ctx := ctxTimeout(t)
 	if err := admin.Do(ctx, "ACL", "SETUSER", oid, "<"+tok1).Err(); err != nil {
 		t.Fatal(err)
 	}
 	probe := redis.NewClient(&redis.Options{Addr: adminOpts.Addr, TLSConfig: adminOpts.TLSConfig, Username: oid, Password: tok1})
-	err = probe.Ping(ctx).Err()
+	err := probe.Ping(ctx).Err()
 	_ = probe.Close()
 	if err == nil || !strings.Contains(err.Error(), "WRONGPASS") {
 		t.Fatalf("token 1 must be refused once removed from the ACL, got %v", err)
 	}
+}
 
+// liveRedisReauth waits for AUTH with token 2 on the pooled connection and
+// checks it succeeded on that same connection.
+func liveRedisReauth(t *testing.T, admin, client *redis.Client, m *entramock.Server, id int64) redisStats {
+	ctx := ctxTimeout(t)
 	before := readRedisStats(t, admin)
 	waitLong(t, "AUTH with token 2 on the pooled connection", 45*time.Second, func() bool {
 		// go-redis re-authenticates a connection while it is idle in the
@@ -363,22 +408,7 @@ func TestLiveEntraRedis(t *testing.T) {
 	if v, err := client.Get(ctx, "user:1").Result(); err != nil || v != "ana" {
 		t.Fatalf("GET after the re-auth: %q %v", v, err)
 	}
-
-	// Control: a re-auth with a token Redis does not know shows up in the
-	// same counters, so the check above would have caught a wrong token.
-	revoked.Store(true)
-	waitLong(t, "the refused re-auth", 45*time.Second, func() bool {
-		_ = client.Get(ctxTimeout(t), "user:1").Err()
-		return readRedisStats(t, admin).denied > after.denied
-	})
-
-	t.Run("token not in the ACL", func(t *testing.T) {
-		bad := liveMock(t, "eyJ0eXAiOiJKV1QifQ.unknown.s1gn")
-		err := mockRegistry(t, bad).Test(ctxTimeout(t), c)
-		if err == nil || !strings.Contains(err.Error(), "WRONGPASS invalid username-password pair") {
-			t.Fatalf("want Redis's refusal, got %v", err)
-		}
-	})
+	return after
 }
 
 // SQL Server cannot validate an Entra token without Azure (or Azure Arc),

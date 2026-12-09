@@ -123,20 +123,27 @@ func TestEntraTokenPerType(t *testing.T) {
 		{TenantID: testTenant, ClientID: certClient, Credential: model.EntraCertificate, Secret: cert.PEM(), Username: "u"},
 	} {
 		for _, typ := range []model.DBType{model.SQLServer, model.Postgres, model.MySQL, model.Redis} {
-			before := len(m.Requests())
-			tok, err := r.entraToken(entraConn(typ, "", e))
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, err := tok.token(ctxTimeout(t))
-			if err != nil || !strings.HasPrefix(got, "mock-token-") {
-				t.Fatalf("%s/%s: %q %v", e.Credential, typ, got, err)
-			}
-			last := m.Requests()[len(m.Requests())-1]
-			if len(m.Requests()) == before || last.Scope != entraScope(typ) || last.Credential != e.Credential {
-				t.Errorf("%s/%s: logged %+v", e.Credential, typ, last)
-			}
+			checkTokenFor(t, m, r, e, typ)
 		}
+	}
+}
+
+// checkTokenFor gets a token for typ with e and checks the mock saw a
+// request for the type's scope with e's credential kind.
+func checkTokenFor(t *testing.T, m *entramock.Server, r *Registry, e *model.Entra, typ model.DBType) {
+	t.Helper()
+	before := len(m.Requests())
+	tok, err := r.entraToken(entraConn(typ, "", e))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := tok.token(ctxTimeout(t))
+	if err != nil || !strings.HasPrefix(got, "mock-token-") {
+		t.Fatalf("%s/%s: %q %v", e.Credential, typ, got, err)
+	}
+	last := m.Requests()[len(m.Requests())-1]
+	if len(m.Requests()) == before || last.Scope != entraScope(typ) || last.Credential != e.Credential {
+		t.Errorf("%s/%s: logged %+v", e.Credential, typ, last)
 	}
 }
 

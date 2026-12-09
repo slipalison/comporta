@@ -504,52 +504,68 @@ func (r *Registry) openEntra(c model.Connection) (*handle, error) {
 	user := strings.TrimSpace(c.Entra.Username)
 	switch c.Type {
 	case model.Postgres:
-		cfg, err := postgresEntraConfig(c.DSN)
-		if err != nil {
-			return nil, err
-		}
-		return &handle{sql: sqlPool(stdlib.OpenDB(*cfg, stdlib.OptionBeforeConnect(pgBeforeConnect(tok, user))))}, nil
+		return openEntraPostgres(c.DSN, tok, user)
 	case model.MySQL:
-		cfg, err := mysqlEntraConfig(c.DSN)
-		if err != nil {
-			return nil, err
-		}
-		cfg.User = user
-		if err := cfg.Apply(mysql.BeforeConnect(mysqlBeforeConnect(tok, user))); err != nil {
-			return nil, err
-		}
-		conn, err := mysql.NewConnector(cfg)
-		if err != nil {
-			return nil, err
-		}
-		return &handle{sql: sqlPool(sql.OpenDB(conn))}, nil
+		return openEntraMySQL(c.DSN, tok, user)
 	case model.SQLServer:
-		p, err := sqlserverEntraConfig(c.DSN)
-		if err != nil {
-			return nil, err
-		}
-		conn, err := mssql.NewSecurityTokenConnector(p, tok.token)
-		if err != nil {
-			return nil, err
-		}
-		return &handle{sql: sqlPool(sql.OpenDB(conn))}, nil
+		return openEntraSQLServer(c.DSN, tok)
 	case model.Redis:
-		opts, err := redisEntraOptions(c.DSN)
-		if err != nil {
-			return nil, err
-		}
-		creds := newRedisCredentials(tok, user, r.redisRefresh, r.log())
-		redisDefaults(opts)
-		opts.Username, opts.Password = "", ""
-		opts.StreamingCredentialsProvider = creds
-		if r.redisHook != nil {
-			r.redisHook(opts)
-		}
-		client := redis.NewClient(opts)
-		client.AddHook(reauthLog{log: r.log(), name: c.Name})
-		return &handle{redis: client, prime: creds.Prime, closers: []func(){creds.Close}}, nil
+		return r.openEntraRedis(c, tok, user)
 	}
 	return nil, ErrEntraUnsupported
+}
+
+func openEntraPostgres(dsn string, tok entraToken, user string) (*handle, error) {
+	cfg, err := postgresEntraConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	return &handle{sql: sqlPool(stdlib.OpenDB(*cfg, stdlib.OptionBeforeConnect(pgBeforeConnect(tok, user))))}, nil
+}
+
+func openEntraMySQL(dsn string, tok entraToken, user string) (*handle, error) {
+	cfg, err := mysqlEntraConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	cfg.User = user
+	if err := cfg.Apply(mysql.BeforeConnect(mysqlBeforeConnect(tok, user))); err != nil {
+		return nil, err
+	}
+	conn, err := mysql.NewConnector(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &handle{sql: sqlPool(sql.OpenDB(conn))}, nil
+}
+
+func openEntraSQLServer(dsn string, tok entraToken) (*handle, error) {
+	p, err := sqlserverEntraConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := mssql.NewSecurityTokenConnector(p, tok.token)
+	if err != nil {
+		return nil, err
+	}
+	return &handle{sql: sqlPool(sql.OpenDB(conn))}, nil
+}
+
+func (r *Registry) openEntraRedis(c model.Connection, tok entraToken, user string) (*handle, error) {
+	opts, err := redisEntraOptions(c.DSN)
+	if err != nil {
+		return nil, err
+	}
+	creds := newRedisCredentials(tok, user, r.redisRefresh, r.log())
+	redisDefaults(opts)
+	opts.Username, opts.Password = "", ""
+	opts.StreamingCredentialsProvider = creds
+	if r.redisHook != nil {
+		r.redisHook(opts)
+	}
+	client := redis.NewClient(opts)
+	client.AddHook(reauthLog{log: r.log(), name: c.Name})
+	return &handle{redis: client, prime: creds.Prime, closers: []func(){creds.Close}}, nil
 }
 
 // entraFingerprint identifies the sign-in settings, secret included, by a
