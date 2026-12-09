@@ -332,8 +332,8 @@
           <p class="field-error" id="c-auth-err" hidden></p>
         </fieldset>
 
-        <div class="entra" id="entra-fields" role="group" aria-labelledby="entra-title" hidden>
-          <p class="entra-title" id="entra-title" data-i18n="entra.title">Service principal</p>
+        <fieldset class="entra" id="entra-fields" hidden>
+          <legend class="entra-title" id="entra-title" data-i18n="entra.title">Service principal</legend>
           <p class="hint entra-help"><span id="entra-help"></span> <a href="https://github.com/slipalison/comporta/blob/main/docs/ENTRA.md" target="_blank" rel="noopener" data-i18n="entra.docs">Setup guide</a></p>
           <div class="field">
             <label for="c-entra-tenant" data-i18n="entra.tenant">Tenant ID</label>
@@ -379,7 +379,7 @@
             <textarea id="c-entra-cert" class="mono pem" rows="5" autocomplete="off" spellcheck="false" aria-describedby="c-entra-cert-hint c-entra-cert-err" placeholder="-----BEGIN CERTIFICATE-----&#10;…&#10;-----BEGIN PRIVATE KEY-----&#10;…"></textarea>
             <div class="file-row">
               <!-- The file is read here, in the browser; only its text is sent. -->
-              <input type="file" id="c-entra-file" accept=".pem,.crt,.cer,.key,.txt,application/x-pem-file" tabindex="-1" hidden>
+              <input type="file" id="c-entra-file" accept=".pem,.crt,.cer,.key,.txt,application/x-pem-file" tabindex="-1" hidden data-i18n-attr="aria-label:entra.loadFile" aria-label="Load a .pem file">
               <button type="button" class="btn btn-sm" id="c-entra-load" aria-describedby="c-entra-file-name" data-i18n="entra.loadFile">Load a .pem file</button>
               <output class="hint" id="c-entra-file-name"></output>
             </div>
@@ -387,13 +387,13 @@
           </div>
 
           <div class="field" id="entra-user-field">
-            <label for="c-entra-user" id="c-entra-user-label"></label>
+            <label for="c-entra-user" id="c-entra-user-label">Username</label>
             <p class="hint" id="c-entra-user-hint"></p>
             <input type="text" id="c-entra-user" class="mono" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="c-entra-user-hint c-entra-user-err">
             <p class="field-error" id="c-entra-user-err" hidden></p>
           </div>
           <p class="hint" id="entra-user-none" hidden></p>
-        </div>
+        </fieldset>
 
         <div class="field">
           <label for="c-dsn" data-i18n="form.dsn">Connection string</label>
