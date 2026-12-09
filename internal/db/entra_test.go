@@ -18,8 +18,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
 	"github.com/alicebob/miniredis/v2"
-	"github.com/go-sql-driver/mysql"
-	"github.com/jackc/pgx/v5"
 	"github.com/microsoft/go-mssqldb/msdsn"
 	"github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/auth"
@@ -279,7 +277,6 @@ func TestEntraLoginHooks(t *testing.T) {
 	if err := pgBeforeConnect(tok, "comporta-app")(ctxTimeout(t), cc); err != nil || cc.User != "comporta-app" || cc.Password != "mock-token-1" {
 		t.Fatalf("pgx: user %q password %q %v", cc.User, cc.Password, err)
 	}
-	var _ func(context.Context, *pgx.ConnConfig) error = pgBeforeConnect(tok, "")
 
 	mc, err := mysqlEntraConfig("mysql://h/db")
 	if err != nil {
@@ -288,7 +285,6 @@ func TestEntraLoginHooks(t *testing.T) {
 	if err := mysqlBeforeConnect(tok, "aad_user")(ctxTimeout(t), mc); err != nil || mc.User != "aad_user" || mc.Passwd != "mock-token-1" {
 		t.Fatalf("mysql: user %q password %q %v", mc.User, mc.Passwd, err)
 	}
-	var _ func(context.Context, *mysql.Config) error = mysqlBeforeConnect(tok, "")
 }
 
 // Through Registry.Test (the pool the gateway uses): the token is fetched
@@ -377,7 +373,10 @@ func TestRedisCredentialsRefreshBeforeExpiry(t *testing.T) {
 		t.Fatalf("first credentials %q %q", u, pw)
 	}
 	waitFor(t, "the refreshed token", func() bool { n, _ := l.count(); return n >= 1 })
-	if u, pw := l.next[0].BasicAuth(); u != testObjectID || pw != "mock-token-2" {
+	l.mu.Lock()
+	first := l.next[0]
+	l.mu.Unlock()
+	if u, pw := first.BasicAuth(); u != testObjectID || pw != "mock-token-2" {
 		t.Fatalf("refreshed credentials %q %q", u, pw)
 	}
 

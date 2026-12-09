@@ -48,29 +48,29 @@ type DBTypeInfo struct {
 
 var DBTypes = map[DBType]DBTypeInfo{
 	Postgres: {
-		Label:       "PostgreSQL",
-		SQL:         true,
-		Dialect:     `PostgreSQL SQL: "double quotes" for identifiers, LIMIT n, ILIKE, ::type casts, schemas (default public)`,
-		Placeholder: "$1, $2, ...",
-		DSNExample:  "postgres://user:pass@host:5432/dbname?sslmode=disable",
+		Label:           "PostgreSQL",
+		SQL:             true,
+		Dialect:         `PostgreSQL SQL: "double quotes" for identifiers, LIMIT n, ILIKE, ::type casts, schemas (default public)`,
+		Placeholder:     "$1, $2, ...",
+		DSNExample:      "postgres://user:pass@host:5432/dbname?sslmode=disable",
 		Entra:           true,
 		EntraDSNExample: "postgres://myserver.postgres.database.azure.com:5432/dbname?sslmode=require",
 	},
 	SQLServer: {
-		Label:       "Microsoft SQL Server",
-		SQL:         true,
-		Dialect:     "T-SQL: SELECT TOP (n) instead of LIMIT, [brackets] for identifiers, GETDATE(), schemas (default dbo)",
-		Placeholder: "@p1, @p2, ...",
-		DSNExample:  "sqlserver://user:pass@host:1433?database=dbname&encrypt=disable",
+		Label:           "Microsoft SQL Server",
+		SQL:             true,
+		Dialect:         "T-SQL: SELECT TOP (n) instead of LIMIT, [brackets] for identifiers, GETDATE(), schemas (default dbo)",
+		Placeholder:     "@p1, @p2, ...",
+		DSNExample:      "sqlserver://user:pass@host:1433?database=dbname&encrypt=disable",
 		Entra:           true,
 		EntraDSNExample: "sqlserver://myserver.database.windows.net?database=dbname&encrypt=true",
 	},
 	MySQL: {
-		Label:       "MySQL / MariaDB",
-		SQL:         true,
-		Dialect:     "MySQL SQL: `backticks` for identifiers, LIMIT n, NOW()",
-		Placeholder: "?",
-		DSNExample:  "mysql://user:pass@host:3306/dbname",
+		Label:           "MySQL / MariaDB",
+		SQL:             true,
+		Dialect:         "MySQL SQL: `backticks` for identifiers, LIMIT n, NOW()",
+		Placeholder:     "?",
+		DSNExample:      "mysql://user:pass@host:3306/dbname",
 		Entra:           true,
 		EntraDSNExample: "mysql://myserver.mysql.database.azure.com:3306/dbname?tls=true",
 	},
@@ -96,9 +96,9 @@ var DBTypes = map[DBType]DBTypeInfo{
 		DSNExample:  "clickhouse://user:pass@host:9000/dbname",
 	},
 	Redis: {
-		Label:      "Redis / Valkey",
-		Dialect:    "Redis commands (NOT SQL): pass the command name and its arguments, e.g. GET user:1, HGETALL session:42, SCAN 0 MATCH order:* COUNT 100. KEYS, SELECT, MULTI, SUBSCRIBE and blocking commands are not available",
-		DSNExample: "redis://user:pass@host:6379/0",
+		Label:           "Redis / Valkey",
+		Dialect:         "Redis commands (NOT SQL): pass the command name and its arguments, e.g. GET user:1, HGETALL session:42, SCAN 0 MATCH order:* COUNT 100. KEYS, SELECT, MULTI, SUBSCRIBE and blocking commands are not available",
+		DSNExample:      "redis://user:pass@host:6379/0",
 		Entra:           true,
 		EntraDSNExample: "rediss://mycache.redis.cache.windows.net:6380/0",
 	},
@@ -157,23 +157,23 @@ type Entra struct {
 }
 
 type Connection struct {
-	ID          int64     `json:"id"`
-	Name        string    `json:"name"`
-	Type        DBType    `json:"type"`
-	Description string    `json:"description"`
-	DSN         string    `json:"-"`
+	ID          int64      `json:"id"`
+	Name        string     `json:"name"`
+	Type        DBType     `json:"type"`
+	Description string     `json:"description"`
+	DSN         string     `json:"-"`
 	Auth        AuthMethod `json:"auth"`
 	Entra       *Entra     `json:"entra,omitempty"`
-	Database    string    `json:"database"`
-	Enabled     bool      `json:"enabled"`
-	AllowInsert bool      `json:"allow_insert"`
-	AllowUpdate bool      `json:"allow_update"`
-	AllowDelete bool      `json:"allow_delete"`
-	AllowDDL    bool      `json:"allow_ddl"`
-	MaxRows     int       `json:"max_rows"`
-	TimeoutSec  int       `json:"timeout_sec"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	Database    string     `json:"database"`
+	Enabled     bool       `json:"enabled"`
+	AllowInsert bool       `json:"allow_insert"`
+	AllowUpdate bool       `json:"allow_update"`
+	AllowDelete bool       `json:"allow_delete"`
+	AllowDDL    bool       `json:"allow_ddl"`
+	MaxRows     int        `json:"max_rows"`
+	TimeoutSec  int        `json:"timeout_sec"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
 func (c Connection) Allows(op Op) bool {

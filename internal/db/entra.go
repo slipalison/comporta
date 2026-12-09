@@ -65,7 +65,7 @@ var (
 	ErrEntraUnsupported = errors.New("this database type does not support Microsoft Entra ID sign-in")
 	ErrEntraMissing     = errors.New("the Microsoft Entra ID settings are missing")
 	ErrEntraDSNPassword = errors.New("with Microsoft Entra ID the connection string must not have a user or password: the access token is the password")
-	ErrEntraTLS         = errors.New("Microsoft Entra ID sends the access token as the password, so the connection must use TLS")
+	ErrEntraTLS         = errors.New("the connection must use TLS: Microsoft Entra ID sends the access token as the password")
 	ErrEntraCertificate = errors.New("the certificate must be a PEM with the certificate and its unencrypted RSA private key")
 )
 
@@ -80,7 +80,7 @@ func CheckEntraCertificate(pemData string) error {
 func parseEntraCertificate(pemData string) ([]*x509.Certificate, *rsa.PrivateKey, error) {
 	certs, key, err := azidentity.ParseCertificates([]byte(pemData), nil)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", ErrEntraCertificate, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrEntraCertificate, err)
 	}
 	rsaKey, ok := key.(*rsa.PrivateKey)
 	if !ok {
@@ -224,7 +224,7 @@ func postgresEntraConfig(dsn string) (*pgx.ConnConfig, error) {
 			return nil, ErrEntraDSNPassword
 		}
 		if m := pgKVSSLMode.FindStringSubmatch(dsn); m != nil {
-			mode, set = m[1], true
+			mode = m[1]
 		} else {
 			dsn = strings.TrimSpace(dsn) + " sslmode=require"
 		}

@@ -135,13 +135,13 @@ func (s *Store) scanConnection(row interface{ Scan(...any) error }) (model.Conne
 }
 
 // sealEntra encrypts the whole service principal, secret included, as JSON;
-// a connection without one stores ''.
+// a connection without one stores ”.
 func (s *Store) sealEntra(e *model.Entra) (string, error) {
 	if e == nil {
 		return "", nil
 	}
 	// model.Entra hides Secret from JSON, so it is stored through its own type.
-	b, err := json.Marshal(sealedEntra{e.TenantID, e.ClientID, e.Credential, e.Secret, e.Username})
+	b, err := json.Marshal(sealedEntra{e.TenantID, e.ClientID, e.Credential, e.Secret, e.Username}) // #nosec G117 -- encrypted right below
 	if err != nil {
 		return "", err
 	}
