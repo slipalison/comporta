@@ -263,6 +263,7 @@ function connCard(c) {
         <h2 class="conn-name">${esc(c.name)}</h2>
         <span class="badge badge-type">${icon("db")}${esc(info.label || c.type)}</span>
         <span class="badge ${risk.cls}">${icon(risk.icon)}${esc(risk.text)}</span>
+        ${c.auth === "entra" ? `<span class="badge badge-auth">${icon("lock")}${esc(t("conn.entra"))}</span>` : ""}
         ${c.enabled ? "" : `<span class="badge">${esc(t("conn.disabled"))}</span>`}
       </div>
       <p class="conn-desc${c.description ? "" : " is-missing"}">${esc(c.description || t("conn.noDescription"))}</p>
@@ -310,7 +311,8 @@ function connFilterValues() {
 const connFiltersActive = () => Object.values(connFilterValues()).some(Boolean);
 
 // connMatches tells whether c passes the filters. Every word of the search
-// must appear in the name, description, database, masked address or type.
+// must appear in the name, description, database, masked address or type;
+// "entra" also finds the connections that sign in with Entra ID.
 function connMatches(c, f) {
   if (f.type && c.type !== f.type) return false;
   if (f.access && accessOf(c) !== f.access) return false;
@@ -318,7 +320,8 @@ function connMatches(c, f) {
   if (f.state === "hidden" && c.enabled) return false;
   if (!f.q) return true;
   const label = state.meta.db_types[c.type]?.label || "";
-  const hay = fold([c.name, c.description, c.database, c.dsn_masked, c.type, label].join("\n"));
+  const entra = c.auth === "entra" ? ["entra id", c.entra?.tenant_id, c.entra?.client_id] : [];
+  const hay = fold([c.name, c.description, c.database, c.dsn_masked, c.type, label, ...entra].join("\n"));
   return fold(f.q).split(/\s+/).every((w) => hay.includes(w));
 }
 
@@ -404,11 +407,21 @@ async function loadConnections() {
   }
 }
 
+// savedAuth is how a saved connection signs in, as the API takes it: the
+// secret goes blank, which keeps the one on the server.
+function savedAuth(c) {
+  if (c.auth !== "entra" || !c.entra) return { auth: "" };
+  const { tenant_id, client_id, credential, username } = c.entra;
+  return { auth: "entra", entra: { tenant_id, client_id, credential, username, secret: "" } };
+}
+
+// payload is a saved connection as a PUT body that changes nothing: the
+// connection string and the Entra secret go blank, which keeps them.
 function payload(c) {
   return {
     name: c.name, type: c.type, description: c.description, dsn: "", database: c.database, enabled: c.enabled,
     allow_insert: c.allow_insert, allow_update: c.allow_update, allow_delete: c.allow_delete, allow_ddl: c.allow_ddl,
-    max_rows: c.max_rows, timeout_sec: c.timeout_sec,
+    max_rows: c.max_rows, timeout_sec: c.timeout_sec, ...savedAuth(c),
   };
 }
 
@@ -469,7 +482,7 @@ async function testSaved(c, button) {
   const label = button.innerHTML;
   button.innerHTML = `<span class="spinner" aria-hidden="true"></span>${esc(t("toast.testing"))}`;
   try {
-    const r = await api("POST", "api/test", { id: c.id, type: c.type, database: c.database });
+    const r = await api("POST", "api/test", { id: c.id, type: c.type, database: c.database, ...savedAuth(c) });
     if (r.ok) toast(t("toast.testOk", { name: c.name, ms: fmtDuration(r.ms) }));
     else toast(t("toast.testFail", { name: c.name, msg: r.error }), { error: true });
   } catch (err) {
@@ -536,23 +549,201 @@ function fillTypes() {
     .join("");
 }
 
-function onTypeChange() {
+// ------------------------------------------------------ Entra ID (form)
+// A service principal signs in with a client secret or a certificate; the
+// server gets the token. The fields show only for the types the server says
+// support it (meta.db_types[type].entra) and only once Entra ID is chosen.
+const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DOMAIN_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
+const PEM_MAX_BYTES = 32 * 1024; // a certificate with its key is a few KB
+
+const entraSupported = (type) => !!state.meta.db_types[type]?.entra;
+const authValue = () => (entraSupported($("#c-type").value) && $("#c-auth-entra").checked ? "entra" : "");
+const credValue = () => ($("#c-entra-cred-cert").checked ? "certificate" : "secret");
+// normalizeGuid accepts a GUID pasted with braces or spaces around it.
+const normalizeGuid = (s) => s.trim().replace(/^\{(.*)\}$/, "$1").trim();
+
+// entraTexts holds what changes with the database type: the one-line help on
+// what must exist on the Azure side, and what the username is. SQL Server
+// takes no username: the token itself says who the app is.
+function entraTexts(type) {
+  switch (type) {
+    case "postgres":
+      return { help: t("entra.helpPostgres"), user: t("entra.userPostgres"), userHint: t("entra.userPostgresHint"), userEmpty: t("valid.userPostgres") };
+    case "mysql":
+      return { help: t("entra.helpMysql"), user: t("entra.userMysql"), userHint: t("entra.userMysqlHint"), userEmpty: t("valid.userMysql") };
+    case "redis":
+      return { help: t("entra.helpRedis"), user: t("entra.userRedis"), userHint: t("entra.userRedisHint"), userEmpty: t("valid.userRedis") };
+    case "sqlserver":
+      return { help: t("entra.helpSqlserver"), none: t("entra.userSqlserver") };
+    default:
+      return { help: "" };
+  }
+}
+
+// secretSaved tells whether a blank secret keeps the saved one: the server
+// keeps it only while the connection stays on Entra ID with the same kind of
+// credential.
+function secretSaved() {
+  const e = state.editing?.auth === "entra" ? state.editing.entra : null;
+  return !!(e?.has_secret && e.credential === credValue());
+}
+
+function hintWithSaved(el, saved, text) {
+  if (saved) el.replaceChildren(iconNode("ok"), document.createTextNode(` ${t("entra.saved")} ${text}`));
+  else el.textContent = text;
+}
+
+// updateAuthUI shows the fields for the chosen way to sign in and fits the
+// connection string hint to it.
+function updateAuthUI() {
   const type = $("#c-type").value;
   const info = state.meta.db_types[type] || {};
+  const supported = entraSupported(type);
+  const entra = authValue() === "entra";
+  $("#auth-field").hidden = !supported;
+  $("#entra-fields").hidden = !entra;
+
   const keep = state.editing ? t("form.dsnKeep") : "";
-  $("#c-dsn-hint").innerHTML = `${esc(keep + t("form.dsnFormat"))}<code>${esc(info.dsn_example || "")}</code>`;
+  const example = (entra && info.entra_dsn_example) || info.dsn_example || "";
+  $("#c-dsn-hint").innerHTML = `${esc(keep)}${entra ? esc(t("form.dsnEntra")) + " " : ""}${esc(t("form.dsnFormat"))}<code>${esc(example)}</code>`;
+  $("#c-dsn").placeholder = example;
+  $("#c-dsn-user-hint").textContent = t(entra ? "form.dsnUserHintEntra" : "form.dsnUserHint");
+  setSecretVisible($("#c-dsn"), $("#toggle-dsn"), $("#c-dsn").type === "text");
+  setSecretVisible($("#c-entra-secret"), $("#toggle-entra-secret"), $("#c-entra-secret").type === "text");
+  if (!entra) return;
+
+  const tx = entraTexts(type);
+  $("#entra-help").textContent = tx.help;
+  const cert = credValue() === "certificate";
+  $("#entra-secret-field").hidden = cert;
+  $("#entra-cert-field").hidden = !cert;
+  const saved = secretSaved();
+  hintWithSaved($("#c-entra-secret-hint"), saved, t("entra.secretHint"));
+  hintWithSaved($("#c-entra-cert-hint"), saved, t("entra.certHint"));
+  $("#entra-user-field").hidden = !!tx.none;
+  $("#entra-user-none").hidden = !tx.none;
+  $("#entra-user-none").textContent = tx.none || "";
+  if (!tx.none) {
+    $("#c-entra-user-label").textContent = tx.user;
+    $("#c-entra-user-hint").textContent = tx.userHint;
+  }
+}
+
+// pemProblem checks the PEM before it goes to the server, for the mistakes
+// that are easy to see here: no certificate, no key, or a key with a password.
+function pemProblem(pem) {
+  if (!pem.includes("-----BEGIN CERTIFICATE-----")) return t("valid.pemNoCert");
+  if (/-----BEGIN ENCRYPTED PRIVATE KEY-----|Proc-Type:\s*4,ENCRYPTED/.test(pem)) return t("valid.pemEncrypted");
+  if (!/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(pem)) return t("valid.pemNoKey");
+  return "";
+}
+
+// checkEntraField validates one Entra field and shows or clears its error.
+// Empty fields only count on submit, never just because focus left them.
+function checkEntraField(field, { submit = false, quiet = false } = {}) {
+  const type = $("#c-type").value;
+  let problem = "";
+  if (field === "entra.tenant_id") {
+    const v = $("#c-entra-tenant").value.trim();
+    if (!v) problem = submit ? t("valid.tenantEmpty") : "";
+    else if (!GUID_RE.test(normalizeGuid(v)) && !DOMAIN_RE.test(v)) problem = t("valid.tenantInvalid");
+  } else if (field === "entra.client_id") {
+    const v = normalizeGuid($("#c-entra-client").value);
+    if (!v) problem = submit ? t("valid.clientEmpty") : "";
+    else if (!GUID_RE.test(v)) problem = t("valid.clientInvalid");
+  } else if (field === "entra.username") {
+    const tx = entraTexts(type);
+    if (tx.none) return true;
+    const v = $("#c-entra-user").value.trim();
+    if (!v) problem = submit ? tx.userEmpty : "";
+    else if (type === "redis" && !GUID_RE.test(normalizeGuid(v))) problem = t("valid.objectId");
+  } else if (field === "entra.secret") {
+    const cert = credValue() === "certificate";
+    const v = (cert ? $("#c-entra-cert") : $("#c-entra-secret")).value.trim();
+    if (!v) problem = submit && !secretSaved() ? t(cert ? "valid.certEmpty" : "valid.secretEmpty") : "";
+    else if (cert) problem = pemProblem(v);
+  }
+  if (problem && quiet) return false;
+  setFieldError(field, problem);
+  return !problem;
+}
+
+const ENTRA_FIELDS = ["entra.tenant_id", "entra.client_id", "entra.secret", "entra.username"];
+
+// validateEntra checks every Entra field and returns whether all are fine.
+function validateEntra() {
+  if (authValue() !== "entra") return true;
+  let ok = true;
+  for (const f of ENTRA_FIELDS) ok = checkEntraField(f, { submit: true }) && ok;
+  return ok;
+}
+
+function entraBody(type) {
+  const cert = credValue() === "certificate";
+  return {
+    tenant_id: $("#c-entra-tenant").value.trim(),
+    client_id: normalizeGuid($("#c-entra-client").value),
+    credential: credValue(),
+    secret: (cert ? $("#c-entra-cert") : $("#c-entra-secret")).value.trim(),
+    username: entraTexts(type).none ? "" : $("#c-entra-user").value.trim(),
+  };
+}
+
+function loadPemFile(file) {
+  if (file.size > PEM_MAX_BYTES) {
+    setFieldError("entra.secret", t("valid.fileTooBig"));
+    return $("#c-entra-cert").focus();
+  }
+  const reader = new FileReader();
+  reader.addEventListener("load", () => {
+    $("#c-entra-cert").value = String(reader.result).trim();
+    $("#c-entra-file-name").textContent = t("entra.fileLoaded", { name: file.name });
+    state.formDirty = true;
+    clearTest();
+    if (!checkEntraField("entra.secret")) $("#c-entra-cert").focus();
+  });
+  reader.addEventListener("error", () => {
+    setFieldError("entra.secret", t("valid.fileRead"));
+    $("#c-entra-cert").focus();
+  });
+  reader.readAsText(file);
+}
+
+function onTypeChange() {
+  const type = $("#c-type").value;
+  // A type without Entra ID goes back to the user and password in the string.
+  if (!entraSupported(type)) $("#c-auth-password").checked = true;
+  for (const f of ["auth", "entra.username"]) setFieldError(f, "");
+  updateAuthUI();
   $("#db-field").hidden = type !== "mongodb";
   clearTest();
 }
 
+// FIELDS maps the API's field names (fieldError.Field) to the control that
+// shows the error. The Entra secret is the input or the PEM box, whichever is
+// in use; a radio group puts the error on its checked radio.
+const FIELDS = {
+  name: () => "c-name", dsn: () => "c-dsn", max_rows: () => "c-rows", timeout_sec: () => "c-timeout", type: () => "c-type",
+  auth: () => ["c-auth-entra", "c-auth-err"],
+  "entra.tenant_id": () => "c-entra-tenant",
+  "entra.client_id": () => "c-entra-client",
+  "entra.credential": () => [credValue() === "certificate" ? "c-entra-cred-cert" : "c-entra-cred-secret", "c-entra-cred-err"],
+  "entra.secret": () => (credValue() === "certificate" ? "c-entra-cert" : "c-entra-secret"),
+  "entra.username": () => "c-entra-user",
+};
+
 function setFieldError(name, message) {
-  const map = { name: "c-name", dsn: "c-dsn", max_rows: "c-rows", timeout_sec: "c-timeout", type: "c-type" };
-  const id = map[name];
-  const input = id && $(`#${id}`);
-  const box = id && $(`#${id}-err`);
-  if (!input) return false;
+  const ids = FIELDS[name]?.();
+  if (!ids) return false;
+  const [id, errId] = Array.isArray(ids) ? ids : [ids, `${ids}-err`];
+  const input = $(`#${id}`);
+  // A field the form is not showing cannot hold the error: the caller falls
+  // back to the message at the top of the form.
+  if (!input || (message && input.closest("[hidden]"))) return false;
   if (message) input.setAttribute("aria-invalid", "true");
   else input.removeAttribute("aria-invalid");
+  const box = $(`#${errId}`);
   if (box) {
     box.textContent = message || "";
     box.hidden = !message;
@@ -561,8 +752,16 @@ function setFieldError(name, message) {
 }
 
 function clearErrors() {
-  for (const f of ["name", "dsn", "max_rows", "timeout_sec", "type"]) setFieldError(f, "");
+  for (const f of Object.keys(FIELDS)) setFieldError(f, "");
+  // The radios that are not checked may still carry an old mark.
+  for (const el of $$('input[type="radio"][aria-invalid]', form)) el.removeAttribute("aria-invalid");
   $("#form-error").hidden = true;
+}
+
+// focusFirstError moves focus to the first field with an error, in the
+// order of the form.
+function focusFirstError() {
+  $('[aria-invalid="true"]', form)?.focus();
 }
 
 function clearTest() {
@@ -582,7 +781,20 @@ function openForm(c) {
   $("#c-desc").value = c?.description || "";
   $("#c-dsn").value = "";
   $("#c-dsn").required = !c;
-  setDsnVisible(false);
+  setSecretVisible($("#c-dsn"), $("#toggle-dsn"), false);
+  const e = c?.auth === "entra" ? c.entra || {} : null;
+  $("#c-auth-entra").checked = !!e;
+  $("#c-auth-password").checked = !e;
+  $("#c-entra-tenant").value = e?.tenant_id || "";
+  $("#c-entra-client").value = e?.client_id || "";
+  $("#c-entra-cred-cert").checked = e?.credential === "certificate";
+  $("#c-entra-cred-secret").checked = e?.credential !== "certificate";
+  $("#c-entra-user").value = e?.username || "";
+  // The secret is write-only, like the connection string.
+  $("#c-entra-secret").value = "";
+  $("#c-entra-cert").value = "";
+  $("#c-entra-file-name").textContent = "";
+  setSecretVisible($("#c-entra-secret"), $("#toggle-entra-secret"), false);
   $("#c-db").value = c?.database || "";
   $("#c-rows").value = c?.max_rows || Math.min(100, state.meta.max_rows_cap || 100);
   $("#c-rows").max = state.meta.max_rows_cap;
@@ -598,12 +810,14 @@ function openForm(c) {
 
 function formBody() {
   const type = $("#c-type").value;
+  const auth = authValue();
   return {
     name: normalizeName($("#c-name").value), type, description: $("#c-desc").value.trim(), dsn: $("#c-dsn").value.trim(),
     database: type === "mongodb" ? $("#c-db").value.trim() : "", enabled: $("#c-enabled").checked,
     allow_insert: $("#c-insert").checked, allow_update: $("#c-update").checked,
     allow_delete: $("#c-delete").checked, allow_ddl: $("#c-ddl").checked,
     max_rows: Number($("#c-rows").value), timeout_sec: Number($("#c-timeout").value),
+    auth, ...(auth ? { entra: entraBody(type) } : {}),
   };
 }
 
@@ -622,19 +836,59 @@ function validateName({ quiet = false } = {}) {
   return true;
 }
 
-function setDsnVisible(show) {
-  const b = $("#toggle-dsn");
-  $("#c-dsn").type = show ? "text" : "password";
-  b.setAttribute("aria-pressed", String(show));
-  $("span", b).textContent = t(show ? "form.hide" : "form.show");
+// setSecretVisible shows or masks a write-only input (the connection string,
+// the client secret) and labels its toggle button.
+function setSecretVisible(input, button, show) {
+  input.type = show ? "text" : "password";
+  button.setAttribute("aria-pressed", String(show));
+  $("span", button).textContent = t(show ? "form.hide" : "form.show");
 }
 
 $("#c-type").addEventListener("change", onTypeChange);
 $("#c-name").addEventListener("blur", () => { if ($("#c-name").value) validateName(); });
 $("#c-name").addEventListener("input", () => { if ($("#c-name").getAttribute("aria-invalid")) validateName({ quiet: true }); });
 $("#c-dsn").addEventListener("input", () => { setFieldError("dsn", ""); clearTest(); });
-$("#toggle-dsn").addEventListener("click", () => setDsnVisible($("#c-dsn").type === "password"));
+$("#toggle-dsn").addEventListener("click", () => setSecretVisible($("#c-dsn"), $("#toggle-dsn"), $("#c-dsn").type === "password"));
+$("#toggle-entra-secret").addEventListener("click", () => {
+  setSecretVisible($("#c-entra-secret"), $("#toggle-entra-secret"), $("#c-entra-secret").type === "password");
+});
 form.addEventListener("input", () => { state.formDirty = true; });
+
+// Choosing how to sign in, or the kind of credential, redraws the fields.
+form.addEventListener("change", (e) => {
+  const name = e.target.name;
+  if (name !== "auth" && name !== "entra_credential") return;
+  state.formDirty = true;
+  setFieldError(name === "auth" ? "auth" : "entra.credential", "");
+  if (name === "entra_credential") setFieldError("entra.secret", "");
+  clearTest();
+  updateAuthUI();
+});
+
+// Each Entra field is checked when focus leaves it (format only) and its
+// error goes away while typing, as soon as the value is right.
+const ENTRA_INPUTS = { "c-entra-tenant": "entra.tenant_id", "c-entra-client": "entra.client_id", "c-entra-user": "entra.username", "c-entra-secret": "entra.secret", "c-entra-cert": "entra.secret" };
+for (const [id, field] of Object.entries(ENTRA_INPUTS)) {
+  const input = $(`#${id}`);
+  input.addEventListener("blur", () => {
+    if (id === "c-entra-tenant" || id === "c-entra-client" || id === "c-entra-user") {
+      const v = input.value.trim();
+      // Show the canonical form of a pasted GUID: no braces, no spaces.
+      if (GUID_RE.test(normalizeGuid(v))) input.value = normalizeGuid(v);
+    }
+    if (input.value.trim()) checkEntraField(field);
+  });
+  input.addEventListener("input", () => {
+    clearTest();
+    if (input.getAttribute("aria-invalid")) checkEntraField(field, { quiet: true });
+  });
+}
+$("#c-entra-load").addEventListener("click", () => $("#c-entra-file").click());
+$("#c-entra-file").addEventListener("change", (e) => {
+  const file = e.target.files?.[0];
+  if (file) loadPemFile(file);
+  e.target.value = ""; // choosing the same file again reads it again
+});
 
 // Turning on a risky permission in the form explains what it means.
 for (const op of OPS.filter((o) => o.risky)) {
@@ -649,23 +903,30 @@ for (const op of OPS.filter((o) => o.risky)) {
 $("#test-btn").addEventListener("click", async () => {
   const r = $("#test-result");
   const b = formBody();
-  if (!b.dsn && !state.editing) {
-    setFieldError("dsn", t("valid.dsnTest"));
-    return $("#c-dsn").focus();
-  }
+  clearTest();
+  const entraOk = validateEntra();
+  if (!b.dsn && !state.editing) setFieldError("dsn", t("valid.dsnTest"));
+  if (!entraOk || (!b.dsn && !state.editing)) return focusFirstError();
   const btn = $("#test-btn");
   btn.setAttribute("aria-busy", "true");
   btn.disabled = true;
   r.className = "test-result";
   r.innerHTML = `<span class="spinner" aria-hidden="true"></span>${esc(t("form.testing"))}`;
   try {
-    const res = await api("POST", "api/test", { id: state.editing?.id || 0, type: b.type, dsn: b.dsn, database: b.database });
+    const res = await api("POST", "api/test", { id: state.editing?.id || 0, type: b.type, dsn: b.dsn, database: b.database, auth: b.auth, ...(b.entra ? { entra: b.entra } : {}) });
     r.className = "test-result " + (res.ok ? "is-ok" : "is-error");
     if (res.ok) showMessage(r, "ok", t("form.testOk", { ms: fmtDuration(res.ms) }));
     else showMessage(r, "error", res.error);
   } catch (err) {
-    r.className = "test-result is-error";
-    showMessage(r, "error", err.localized);
+    // A validation error points at a field; anything else shows here.
+    if (err.field && setFieldError(err.field, err.localized)) {
+      r.className = "test-result";
+      r.textContent = "";
+      focusFirstError();
+    } else {
+      r.className = "test-result is-error";
+      showMessage(r, "error", err.localized);
+    }
   } finally {
     btn.removeAttribute("aria-busy");
     btn.disabled = false;
@@ -676,11 +937,10 @@ form.addEventListener("submit", async (e) => {
   e.preventDefault();
   clearErrors();
   const body = formBody();
-  if (!validateName()) return $("#c-name").focus();
-  if (!body.dsn && !state.editing) {
-    setFieldError("dsn", t("valid.dsnEmpty"));
-    return $("#c-dsn").focus();
-  }
+  const nameOk = validateName();
+  const entraOk = validateEntra();
+  if (!body.dsn && !state.editing) setFieldError("dsn", t("valid.dsnEmpty"));
+  if (!nameOk || !entraOk || (!body.dsn && !state.editing)) return focusFirstError();
   const save = $("#save-btn");
   save.setAttribute("aria-busy", "true");
   save.disabled = true;
@@ -694,7 +954,7 @@ form.addEventListener("submit", async (e) => {
     void loadStats();
   } catch (err) {
     if (err.field && setFieldError(err.field, err.localized)) {
-      $(`[aria-invalid="true"]`, form)?.focus();
+      focusFirstError();
     } else {
       const box = $("#form-error");
       box.textContent = err.localized;
@@ -945,7 +1205,7 @@ $("#storage-dismiss").addEventListener("click", () => {
 function renderTexts() {
   applyStatic();
   setTitle();
-  setDsnVisible($("#c-dsn").type === "text");
+  updateAuthUI();
   if (state.meta.retention_days) $("#retention").textContent = t("audit.retention", { days: state.meta.retention_days });
   renderPulse();
   renderClients();

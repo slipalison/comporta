@@ -317,6 +317,86 @@
 
       <fieldset>
         <legend data-i18n="form.access">Access</legend>
+        <!-- Shown only for the types the server says support Entra ID
+             (meta.db_types[type].entra). -->
+        <fieldset class="choice" id="auth-field" hidden>
+          <legend data-i18n="form.auth">Authentication</legend>
+          <label class="choice-item">
+            <input type="radio" name="auth" id="c-auth-password" value="" checked>
+            <span><b data-i18n="form.authPassword">User and password in the connection string</b></span>
+          </label>
+          <label class="choice-item">
+            <input type="radio" name="auth" id="c-auth-entra" value="entra" aria-describedby="c-auth-entra-hint">
+            <span><b data-i18n="form.authEntra">Microsoft Entra ID (service principal)</b><small id="c-auth-entra-hint" data-i18n="form.authEntraHint"></small></span>
+          </label>
+          <p class="field-error" id="c-auth-err" hidden></p>
+        </fieldset>
+
+        <div class="entra" id="entra-fields" role="group" aria-labelledby="entra-title" hidden>
+          <p class="entra-title" id="entra-title" data-i18n="entra.title">Service principal</p>
+          <p class="hint entra-help"><span id="entra-help"></span> <a href="https://github.com/slipalison/comporta/blob/main/docs/ENTRA.md" target="_blank" rel="noopener" data-i18n="entra.docs">Setup guide</a></p>
+          <div class="field-row">
+            <div class="field">
+              <label for="c-entra-tenant" data-i18n="entra.tenant">Tenant ID</label>
+              <p class="hint" id="c-entra-tenant-hint" data-i18n="entra.tenantHint"></p>
+              <input type="text" id="c-entra-tenant" class="mono" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="c-entra-tenant-hint c-entra-tenant-err">
+              <p class="field-error" id="c-entra-tenant-err" hidden></p>
+            </div>
+            <div class="field">
+              <label for="c-entra-client" data-i18n="entra.client">Client ID</label>
+              <p class="hint" id="c-entra-client-hint" data-i18n="entra.clientHint"></p>
+              <input type="text" id="c-entra-client" class="mono" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="c-entra-client-hint c-entra-client-err">
+              <p class="field-error" id="c-entra-client-err" hidden></p>
+            </div>
+          </div>
+
+          <fieldset class="choice choice-inline" id="entra-cred-field">
+            <legend data-i18n="entra.credential">Credential</legend>
+            <label class="choice-item">
+              <input type="radio" name="entra_credential" id="c-entra-cred-secret" value="secret" checked>
+              <span><b data-i18n="entra.credSecret">Client secret</b></span>
+            </label>
+            <label class="choice-item">
+              <input type="radio" name="entra_credential" id="c-entra-cred-cert" value="certificate">
+              <span><b data-i18n="entra.credCert">Certificate</b></span>
+            </label>
+            <p class="field-error" id="c-entra-cred-err" hidden></p>
+          </fieldset>
+
+          <div class="field" id="entra-secret-field">
+            <label for="c-entra-secret" data-i18n="entra.secret">Client secret</label>
+            <p class="hint" id="c-entra-secret-hint"></p>
+            <div class="input-group">
+              <input type="password" id="c-entra-secret" class="mono" autocomplete="off" spellcheck="false" aria-describedby="c-entra-secret-hint c-entra-secret-err">
+              <button type="button" class="btn" id="toggle-entra-secret" aria-pressed="false" aria-controls="c-entra-secret">
+                <svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg><span>Show</span>
+              </button>
+            </div>
+            <p class="field-error" id="c-entra-secret-err" hidden></p>
+          </div>
+
+          <div class="field" id="entra-cert-field" hidden>
+            <label for="c-entra-cert" data-i18n="entra.cert">Certificate and private key (PEM)</label>
+            <p class="hint" id="c-entra-cert-hint"></p>
+            <textarea id="c-entra-cert" class="mono pem" rows="5" autocomplete="off" spellcheck="false" aria-describedby="c-entra-cert-hint c-entra-cert-err" placeholder="-----BEGIN CERTIFICATE-----&#10;…&#10;-----BEGIN PRIVATE KEY-----&#10;…"></textarea>
+            <div class="file-row">
+              <!-- The file is read here, in the browser; only its text is sent. -->
+              <input type="file" id="c-entra-file" accept=".pem,.crt,.cer,.key,.txt,application/x-pem-file" tabindex="-1" hidden>
+              <button type="button" class="btn btn-sm" id="c-entra-load" aria-describedby="c-entra-file-name" data-i18n="entra.loadFile">Load a .pem file</button>
+              <output class="hint" id="c-entra-file-name"></output>
+            </div>
+            <p class="field-error" id="c-entra-cert-err" hidden></p>
+          </div>
+
+          <div class="field" id="entra-user-field">
+            <label for="c-entra-user" id="c-entra-user-label"></label>
+            <p class="hint" id="c-entra-user-hint"></p>
+            <input type="text" id="c-entra-user" class="mono" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="c-entra-user-hint c-entra-user-err">
+            <p class="field-error" id="c-entra-user-err" hidden></p>
+          </div>
+          <p class="hint" id="entra-user-none" hidden></p>
+        </div>
+
         <div class="field">
           <label for="c-dsn" data-i18n="form.dsn">Connection string</label>
           <p class="hint" id="c-dsn-hint"></p>
@@ -327,7 +407,7 @@
             </button>
           </div>
           <p class="field-error" id="c-dsn-err" hidden></p>
-          <p class="hint" data-i18n="form.dsnUserHint"></p>
+          <p class="hint" id="c-dsn-user-hint"></p>
         </div>
         <div class="field" id="db-field" hidden>
           <label for="c-db"><span data-i18n="form.database">Default database</span> <span class="optional" data-i18n="form.databaseOptional">(optional if it is in the URI)</span></label>
