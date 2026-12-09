@@ -30,11 +30,11 @@ b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 # 256-byte RS256-sized signature): about 1,050 characters, as real ones
 # are long. Nothing validates it; the databases take it as a password.
 jwt() {
-	local now h p s
+	local aud=$1 now h p s
 	now=$(date +%s)
 	h=$(printf '{"typ":"JWT","alg":"RS256","x5t":"entramock","kid":"entramock"}' | b64url)
 	p=$(printf '{"aud":"%s","iss":"https://sts.windows.net/00000000-0000-0000-0000-000000000000/","iat":%d,"nbf":%d,"exp":%d,"appid":"11111111-2222-3333-4444-555555555555","appidacr":"1","idp":"https://sts.windows.net/00000000-0000-0000-0000-000000000000/","oid":"%s","sub":"%s","tid":"00000000-0000-0000-0000-000000000000","uti":"%s","ver":"1.0"}' \
-		"$1" "$now" "$now" $((now + 3600)) "$OBJECT_ID" "$OBJECT_ID" "$(openssl rand -hex 8)" | b64url)
+		"$aud" "$now" "$now" $((now + 3600)) "$OBJECT_ID" "$OBJECT_ID" "$(openssl rand -hex 8)" | b64url)
 	s=$(openssl rand 256 | b64url)
 	printf '%s.%s.%s' "$h" "$p" "$s"
 }
@@ -59,7 +59,7 @@ wait_for() { # name, command...
 certs() {
 	mkdir -p "$DIR/tls"
 	chmod 700 "$DIR"
-	[ -f "$DIR/tls/server.crt" ] && return
+	[[ -f "$DIR/tls/server.crt" ]] && return
 	(
 		cd "$DIR/tls"
 		openssl req -x509 -newkey rsa:2048 -nodes -days 7 -subj "/CN=comporta live test CA" \
@@ -72,7 +72,7 @@ certs() {
 }
 
 secrets() {
-	[ -f "$DIR/secrets" ] && return
+	[[ -f "$DIR/secrets" ]] && return
 	{
 		echo "TOKEN1=$(jwt https://ossrdbms-aad.database.windows.net)"
 		echo "TOKEN2=$(jwt https://redis.azure.com)"
@@ -110,7 +110,8 @@ up_postgres() {
 }
 
 mysql_data() { # container client
-	docker exec -i "$1" sh -c "MYSQL_PWD=\"\$MYSQL_ROOT_PASSWORD\$MARIADB_ROOT_PASSWORD\" exec $2 -uroot" <<-EOF
+	local container=$1 client=$2
+	docker exec -i "$container" sh -c "MYSQL_PWD=\"\$MYSQL_ROOT_PASSWORD\$MARIADB_ROOT_PASSWORD\" exec $client -uroot" <<-EOF
 		CREATE TABLE shop.orders (id INT PRIMARY KEY, customer VARCHAR(50), total DECIMAL(10,2));
 		INSERT INTO shop.orders VALUES (1, 'ana', 10.5), (2, 'bia', 20);
 		GRANT SELECT ON shop.* TO '$ROLE'@'%';
@@ -118,7 +119,7 @@ mysql_data() { # container client
 }
 
 up_mysql() {
-	printf 'MYSQL_ROOT_PASSWORD=%s\nMYSQL_DATABASE=shop\n' "$ADMIN_PASS" >"$DIR/mysql.env"
+	printf '%s=%s\nMYSQL_DATABASE=shop\n' MYSQL_ROOT_PASSWORD "$ADMIN_PASS" >"$DIR/mysql.env"
 	chmod 600 "$DIR/mysql.env"
 	docker run -d --name ct-entra-mysql -p "127.0.0.1:$MYSQL_PORT:3306" --env-file "$DIR/mysql.env" \
 		-v "$DIR:/live:ro" mysql:8.4 sh -c '
@@ -148,7 +149,7 @@ up_mariadb() {
 	printf 'auth required pam_exec.so expose_authtok quiet /etc/entra/check-token\naccount required pam_permit.so\n' >"$DIR/pam-mariadb"
 	printf '%s' "$MYSQL_TOKEN" >"$DIR/mariadb-token"
 	chmod 600 "$DIR/mariadb-token"
-	printf 'MARIADB_ROOT_PASSWORD=%s\nMARIADB_DATABASE=shop\n' "$ADMIN_PASS" >"$DIR/mariadb.env"
+	printf '%s=%s\nMARIADB_DATABASE=shop\n' MARIADB_ROOT_PASSWORD "$ADMIN_PASS" >"$DIR/mariadb.env"
 	chmod 600 "$DIR/mariadb.env"
 	docker run -d --name ct-entra-mariadb -p "127.0.0.1:$MARIADB_PORT:3306" --env-file "$DIR/mariadb.env" \
 		-v "$DIR:/live:ro" mariadb:11.4 sh -c '
@@ -200,7 +201,7 @@ up_sqlserver() {
 	# The server presents the test CA's certificate (encrypt=true verifies
 	# it). It cannot validate an Entra token without Azure Arc, so the test
 	# only proves what Comporta sends.
-	printf 'ACCEPT_EULA=Y\nMSSQL_SA_PASSWORD=Aa1-%s\nMSSQL_MEMORY_LIMIT_MB=1536\n' "$ADMIN_PASS" >"$DIR/mssql.env"
+	printf 'ACCEPT_EULA=Y\n%s=Aa1-%s\nMSSQL_MEMORY_LIMIT_MB=1536\n' MSSQL_SA_PASSWORD "$ADMIN_PASS" >"$DIR/mssql.env"
 	chmod 600 "$DIR/mssql.env"
 	printf '[network]\ntlscert = /etc/mssql-tls/server.crt\ntlskey = /etc/mssql-tls/server.key\ntlsprotocols = 1.2\nforceencryption = 0\n' >"$DIR/mssql.conf"
 	docker run -d --name ct-entra-sqlserver -u 0 -p "127.0.0.1:$MSSQL_PORT:1433" --env-file "$DIR/mssql.env" \
@@ -236,12 +237,15 @@ write_env() {
 	chmod 600 "$DIR/env"
 }
 
-running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
+running() {
+	local name=$1
+	[[ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" == true ]]
+}
 
 case "${1:-}" in
 up)
 	shift
-	[ $# -eq 0 ] && set -- postgres mysql mariadb redis
+	[[ $# -eq 0 ]] && set -- postgres mysql mariadb redis
 	certs
 	secrets
 	# shellcheck disable=SC1091

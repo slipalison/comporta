@@ -61,14 +61,21 @@ func Open(path string, c *Cipher) (*Store, error) {
 	return s, nil
 }
 
-// sealedColumns are the connection columns encrypted with the cipher.
-var sealedColumns = []string{"dsn_enc", "entra_enc"}
+// sealedColumn is a connection column encrypted with the cipher, with its
+// two queries written out in full: no SQL is ever assembled from strings.
+type sealedColumn struct {
+	selectAll, update string
+}
+
+var sealedColumns = []sealedColumn{
+	{"SELECT id, dsn_enc FROM connections", "UPDATE connections SET dsn_enc = ? WHERE id = ?"},
+	{"SELECT id, entra_enc FROM connections", "UPDATE connections SET entra_enc = ? WHERE id = ?"},
+}
 
 // outdatedSecrets returns the sealed values of column, by id, that were not
 // written in the current format. Empty values (no Entra ID) are skipped.
-func (s *Store) outdatedSecrets(ctx context.Context, column string) (map[int64]string, error) {
-	// column is one of sealedColumns, never user input.
-	rows, err := s.db.QueryContext(ctx, "SELECT id, "+column+" FROM connections") // #nosec G202
+func (s *Store) outdatedSecrets(ctx context.Context, column sealedColumn) (map[int64]string, error) {
+	rows, err := s.db.QueryContext(ctx, column.selectAll)
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +111,7 @@ func (s *Store) reencrypt(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			if _, err := s.db.ExecContext(ctx, "UPDATE connections SET "+column+" = ? WHERE id = ?", fresh, id); err != nil { // #nosec G202
+			if _, err := s.db.ExecContext(ctx, column.update, fresh, id); err != nil {
 				return err
 			}
 		}

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # A static Go binary (no CGO: every driver is pure Go) on a distroless image,
 # with no shell and no package manager.
-FROM golang:1.27.3-alpine AS build
+FROM golang:1.27.5-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
