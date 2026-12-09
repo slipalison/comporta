@@ -88,6 +88,7 @@ docker compose up -d
 - **Permissões por conexão.** `INSERT`, `UPDATE`, `DELETE` e `DDL/Admin` ligam e desligam em cada banco, e valem na próxima chamada da IA. `SELECT` está sempre liberado.
 - **Auditoria de toda chamada.** Qual cliente, qual conexão, o comando, os parâmetros, o resultado, as linhas e a duração. Filtros, detalhe e exportação em CSV.
 - **Vários bancos ao mesmo tempo**, cada um com o seu pool de conexões.
+- **Login com Microsoft Entra ID** para Azure SQL, PostgreSQL, MySQL e Redis, com um service principal no lugar da senha. Veja [Microsoft Entra ID](#microsoft-entra-id).
 - **Imagem pequena e fechada.** Uns 13 MB comprimida: binário Go estático em distroless, sem shell.
 - **Interface em inglês e português**, acessível (WCAG 2.2 AA) e boa de usar no celular.
 
@@ -101,16 +102,20 @@ docker compose up -d
 
 | Banco | Connection string | Também funciona com | Observações |
 |---|---|---|---|
-| PostgreSQL | `postgres://user:pass@host:5432/db?sslmode=require` | CockroachDB, YugabyteDB, TimescaleDB, Supabase, Neon, Aurora PostgreSQL, AlloyDB | leituras em transação `READ ONLY` |
-| SQL Server | `sqlserver://user:pass@host:1433?database=db` | Azure SQL | leituras em transação sempre desfeita |
-| MySQL / MariaDB | `mysql://user:pass@host:3306/db` | TiDB, PlanetScale, Aurora MySQL | leituras em transação `READ ONLY` |
+| PostgreSQL | `postgres://user:pass@host:5432/db?sslmode=require` | CockroachDB, YugabyteDB, TimescaleDB, Supabase, Neon, Aurora PostgreSQL, AlloyDB | leituras em transação `READ ONLY`; login com Entra ID (Azure) |
+| SQL Server | `sqlserver://user:pass@host:1433?database=db` | Azure SQL | leituras em transação sempre desfeita; login com Entra ID |
+| MySQL / MariaDB | `mysql://user:pass@host:3306/db` | TiDB, PlanetScale, Aurora MySQL | leituras em transação `READ ONLY`; login com Entra ID (Azure) |
 | Oracle Database | `oracle://user:pass@host:1521/service_name` | Oracle Autonomous Database | leituras em transação `SET TRANSACTION READ ONLY`; testado com o Oracle 23ai Free |
 | SQLite | `/data/files/app.db` | | o arquivo precisa estar dentro do container (monte-o) |
 | ClickHouse | `clickhouse://user:pass@host:9000/db` | ClickHouse Cloud | sem transações: leituras rodam com `readonly=1`, e não há `dry_run` |
 | MongoDB | `mongodb://user:pass@host:27017/db?authSource=admin` | MongoDB Atlas | operações estruturadas, Extended JSON |
-| Redis / Valkey | `redis://user:pass@host:6379/0` (`rediss://` com TLS) | Valkey, KeyDB, Dragonfly, ElastiCache, Upstash | um comando por chamada; veja abaixo |
+| Redis / Valkey | `redis://user:pass@host:6379/0` (`rediss://` com TLS) | Valkey, KeyDB, Dragonfly, ElastiCache, Upstash | um comando por chamada; veja abaixo; login com Entra ID (Azure) |
 
 Todos os drivers são Go puro, o que mantém a imagem pequena e sem bibliotecas nativas. É também por isso que alguns bancos ainda não estão aqui: Snowflake e BigQuery trariam SDKs maiores que o resto da imagem, e IBM Db2 e DuckDB exigem bibliotecas C. [Abra uma issue](https://github.com/slipalison/comporta/issues) se precisar de um deles.
+
+### Microsoft Entra ID
+
+PostgreSQL, SQL Server, MySQL e Redis na Azure podem entrar com um **service principal do Microsoft Entra ID** (um registro de app com client secret ou certificado) no lugar da senha. No formulário da conexão, escolha *Microsoft Entra ID (service principal)* e informe o tenant ID, o client ID e o segredo. O Comporta obtém tokens de curta duração, renova e exige TLS. O segredo é criptografado como as connection strings e nunca é mostrado de novo. Configuração de cada banco, solução de problemas e nuvens soberanas (o guia está em inglês): [docs/ENTRA.md](docs/ENTRA.md).
 
 ## Conectar clientes de IA
 
@@ -136,6 +141,7 @@ Tudo é configurado por variáveis de ambiente.
 | `COMPORTA_SECRET_KEY` | chave aleatória em `/data/secret.key` | Frase que criptografa as connection strings guardadas (AES-256-GCM, chave derivada por Argon2id). Trocar a frase depois torna as connection strings guardadas ilegíveis, e o servidor não sobe. |
 | `COMPORTA_LOG_RETENTION_DAYS` | `30` | Registros de auditoria mais antigos que isso são apagados de hora em hora. |
 | `COMPORTA_MAX_ROWS_CAP` | `1000` | Máximo de linhas que uma consulta pode devolver; cada conexão define o seu limite abaixo disso. |
+| `COMPORTA_ENTRA_DISABLE_INSTANCE_DISCOVERY` | desligada | `true` pula a consulta de metadados do Entra ID em nuvens privadas. Nuvens soberanas usam `AZURE_AUTHORITY_HOST`; veja [docs/ENTRA.md](docs/ENTRA.md). |
 | `COMPORTA_PORT` | `7843` | Porta no host, sempre em `127.0.0.1` (só no Docker Compose). |
 
 Mantenha o `comporta.env` (ou o `.env`) fora das pastas que os seus agentes de IA conseguem ler: quem tem a senha da interface muda as permissões.

@@ -61,6 +61,8 @@ The same images are on `ghcr.io/slipalison/comporta`, with the same digests. Pla
 | `COMPORTA_LOG_RETENTION_DAYS` | `30` | Days to keep audit records. |
 | `COMPORTA_MAX_ROWS_CAP` | `1000` | Most rows any query may return. |
 
+Azure databases (SQL Server, PostgreSQL, MySQL, Redis) can sign in with a Microsoft Entra ID service principal instead of a password: [setup guide](https://github.com/slipalison/comporta/blob/main/docs/ENTRA.md). For sovereign clouds set `AZURE_AUTHORITY_HOST`; `COMPORTA_ENTRA_DISABLE_INSTANCE_DISCOVERY=true` is for private clouds.
+
 Data lives in the `/data` volume. The container runs as a non-root user, on a distroless image with no shell, and listens on port `8080`.
 
 License: MIT.
