@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"regexp"
 	"strings"
@@ -471,14 +472,16 @@ func (r *Registry) openEntra(c model.Connection) (*handle, error) {
 		if err != nil {
 			return nil, err
 		}
-		creds := newRedisCredentials(tok, user, r.redisRefresh)
+		creds := newRedisCredentials(tok, user, r.redisRefresh, r.log())
 		redisDefaults(opts)
 		opts.Username, opts.Password = "", ""
 		opts.StreamingCredentialsProvider = creds
 		if r.redisHook != nil {
 			r.redisHook(opts)
 		}
-		return &handle{redis: redis.NewClient(opts), closers: []func(){creds.Close}}, nil
+		client := redis.NewClient(opts)
+		client.AddHook(reauthLog{log: r.log(), name: c.Name})
+		return &handle{redis: client, prime: creds.Prime, closers: []func(){creds.Close}}, nil
 	}
 	return nil, ErrEntraUnsupported
 }
@@ -516,41 +519,71 @@ type redisCredentials struct {
 	tok      entraToken
 	username string
 	timing   redisRefresh
+	log      *slog.Logger
 
 	mu        sync.Mutex
 	listeners map[auth.CredentialsListener]struct{}
+	last      auth.Credentials // the latest token, while it is fresh enough to hand out
 	expires   time.Time
 	running   bool
 	done      chan struct{}
 	closed    bool
+
+	afterStop func() // tests: runs when the refresh loop has decided to stop
 }
 
-func newRedisCredentials(tok entraToken, username string, timing redisRefresh) *redisCredentials {
+func newRedisCredentials(tok entraToken, username string, timing redisRefresh, log *slog.Logger) *redisCredentials {
 	if timing == (redisRefresh{}) {
 		timing = defaultRedisRefresh
 	}
-	return &redisCredentials{tok: tok, username: username, timing: timing,
+	if log == nil {
+		log = slog.Default()
+	}
+	return &redisCredentials{tok: tok, username: username, timing: timing, log: log,
 		listeners: map[auth.CredentialsListener]struct{}{}, done: make(chan struct{})}
 }
 
-// fetch gets a token: the cached one while it has more than 5 minutes left.
-func (p *redisCredentials) fetch() (auth.Credentials, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+// fetch gets a token within ctx: the credential's cached one while it has
+// more than 5 minutes left.
+func (p *redisCredentials) fetch(ctx context.Context) (auth.Credentials, error) {
 	t, err := p.tok.get(ctx)
 	if err != nil {
 		return nil, err
 	}
+	creds := auth.NewBasicCredentials(p.username, t.Token)
 	p.mu.Lock()
-	p.expires = t.ExpiresOn
+	p.last, p.expires = creds, t.ExpiresOn
 	p.mu.Unlock()
-	return auth.NewBasicCredentials(p.username, t.Token), nil
+	return creds, nil
+}
+
+// Prime fetches the first token within ctx (the connection test's timeout):
+// go-redis subscribes without a context, and Subscribe then hands out this
+// token instead of fetching one.
+func (p *redisCredentials) Prime(ctx context.Context) error {
+	_, err := p.fetch(ctx)
+	return err
+}
+
+// current is the latest token while it is not yet due for refresh.
+func (p *redisCredentials) current() auth.Credentials {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.last != nil && time.Until(p.expires) > p.timing.lead {
+		return p.last
+	}
+	return nil
 }
 
 func (p *redisCredentials) Subscribe(l auth.CredentialsListener) (auth.Credentials, auth.UnsubscribeFunc, error) {
-	creds, err := p.fetch()
-	if err != nil {
-		return nil, nil, err
+	creds := p.current()
+	if creds == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		var err error
+		if creds, err = p.fetch(ctx); err != nil {
+			return nil, nil, err
+		}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -593,9 +626,17 @@ func (p *redisCredentials) nextRefresh() time.Duration {
 	return wait
 }
 
-func (p *redisCredentials) snapshot() []auth.CredentialsListener {
+// listenersOrStop returns the subscribed connections or, when there are
+// none, marks the loop stopped. Both in one critical section: a Subscribe
+// either lands before (and is returned) or sees running false and starts a
+// new loop.
+func (p *redisCredentials) listenersOrStop() []auth.CredentialsListener {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if len(p.listeners) == 0 {
+		p.running = false
+		return nil
+	}
 	out := make([]auth.CredentialsListener, 0, len(p.listeners))
 	for l := range p.listeners {
 		out = append(out, l)
@@ -611,19 +652,22 @@ func (p *redisCredentials) refreshLoop() {
 			return
 		case <-time.After(wait):
 		}
-		listeners := p.snapshot()
-		if len(listeners) == 0 {
+		listeners := p.listenersOrStop()
+		if listeners == nil {
 			// No connection left: stop until the next one subscribes.
-			p.mu.Lock()
-			p.running = false
-			p.mu.Unlock()
+			if p.afterStop != nil {
+				p.afterStop()
+			}
 			return
 		}
-		creds, err := p.fetch()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		creds, err := p.fetch(ctx)
+		cancel()
 		if err != nil {
-			for _, l := range listeners {
-				l.OnError(err)
-			}
+			// Logged once here, not handed to each connection: go-redis would
+			// log it once per connection. The connections keep the current
+			// token until it expires; the refresh is retried before that.
+			p.log.Warn("Redis: could not refresh the Entra ID token; retrying", "retry", p.timing.retry, "err", err)
 			wait = p.timing.retry
 			continue
 		}
@@ -632,4 +676,30 @@ func (p *redisCredentials) refreshLoop() {
 		}
 		wait = p.nextRefresh()
 	}
+}
+
+// reauthLog reports in Comporta's log a Redis connection that failed to
+// re-authenticate with a new token. go-redis runs that AUTH through the
+// client's hooks and only prints the failure with its own logger; the first
+// sign-in goes in the HELLO handshake, and its failure reaches the caller.
+type reauthLog struct {
+	log  *slog.Logger
+	name string
+}
+
+func (reauthLog) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h reauthLog) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		if err != nil && cmd.Name() == "auth" {
+			// Never the arguments: the token is one of them.
+			h.log.Warn("Redis: re-authentication with a new Entra ID token failed", "connection", h.name, "err", err)
+		}
+		return err
+	}
+}
+
+func (reauthLog) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
 }

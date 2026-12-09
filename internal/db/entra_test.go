@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -396,7 +397,8 @@ func TestRedisCredentialsRefreshBeforeExpiry(t *testing.T) {
 	m.SetExpiresIn(4*time.Minute + time.Second) // refresh ~1 s from now (lead 4 min)
 	r := mockRegistry(t, m)
 	tok, _ := r.entraToken(entraConn(model.Redis, "", secretEntra(testObjectID)))
-	p := newRedisCredentials(tok, testObjectID, redisRefresh{lead: 4 * time.Minute, floor: 10 * time.Millisecond, retry: 50 * time.Millisecond})
+	logs := &logRecorder{}
+	p := newRedisCredentials(tok, testObjectID, redisRefresh{lead: 4 * time.Minute, floor: 10 * time.Millisecond, retry: 50 * time.Millisecond}, logs.logger())
 	defer p.Close()
 
 	l := &listener{}
@@ -415,9 +417,9 @@ func TestRedisCredentialsRefreshBeforeExpiry(t *testing.T) {
 		t.Fatalf("refreshed credentials %q %q", u, pw)
 	}
 
-	// A failed refresh is reported to the connections and retried.
+	// A failed refresh is logged and retried.
 	m.Fail(&entramock.ErrInvalidSecret)
-	waitFor(t, "the refresh error", func() bool { _, e := l.count(); return e >= 1 })
+	waitFor(t, "the refresh error", func() bool { return logs.count("could not refresh") >= 1 })
 	m.Fail(nil)
 	n, _ := l.count()
 	waitFor(t, "recovery", func() bool { k, _ := l.count(); return k > n })
@@ -450,47 +452,17 @@ func (c recConn) Write(b []byte) (int, error) {
 // token over TLS, and sends AUTH with the next token before the first one
 // expires.
 func TestRedisEntraEndToEnd(t *testing.T) {
-	cert, err := entramock.NewServerCertificate("127.0.0.1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// miniredis needs a certificate valid for 127.0.0.1.
-	pair, err := tls.X509KeyPair(cert.CertPEM, cert.KeyPEM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mr, err := miniredis.RunTLS(&tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer mr.Close()
-
 	m := newMock(t)
 	m.SetExpiresIn(4*time.Minute + time.Second)
+	r := mockRegistry(t, m)
+	r.redisRefresh = redisRefresh{lead: 4 * time.Minute, floor: 10 * time.Millisecond, retry: 50 * time.Millisecond}
+	mr, written := tlsMiniredis(t, r)
 	// Each token becomes the password Redis accepts as soon as it is issued.
 	m.SetTokenFunc(func(_ string, n int) string {
 		tok := fmt.Sprintf("tok-%d", n)
 		mr.RequireUserAuth(testObjectID, tok)
 		return tok
 	})
-	r := mockRegistry(t, m)
-	r.redisRefresh = redisRefresh{lead: 4 * time.Minute, floor: 10 * time.Millisecond, retry: 50 * time.Millisecond}
-	roots := x509.NewCertPool()
-	roots.AppendCertsFromPEM(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Cert.Raw}))
-	var mu sync.Mutex
-	wire := &bytes.Buffer{}
-	r.redisHook = func(o *redis.Options) {
-		o.TLSConfig.RootCAs = roots
-		tlsCfg := o.TLSConfig.Clone()
-		o.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			d := &tls.Dialer{Config: tlsCfg}
-			conn, err := d.DialContext(ctx, network, addr)
-			if err != nil {
-				return nil, err
-			}
-			return recConn{conn, &mu, wire}, nil
-		}
-	}
 	c := entraConn(model.Redis, "rediss://127.0.0.1:"+mr.Port()+"/0", secretEntra(testObjectID))
 	if err := r.Test(ctxTimeout(t), c); err != nil {
 		t.Fatalf("Test: %v", err)
@@ -502,7 +474,6 @@ func TestRedisEntraEndToEnd(t *testing.T) {
 	if err := client.Set(ctxTimeout(t), "k", "v", 0).Err(); err != nil {
 		t.Fatalf("SET after sign-in: %v", err)
 	}
-	written := func() string { mu.Lock(); defer mu.Unlock(); return wire.String() }
 	if !strings.Contains(written(), testObjectID) || !strings.Contains(written(), "tok-") {
 		t.Fatalf("the sign-in must carry the object id and the token: %q", written())
 	}
@@ -519,6 +490,47 @@ func TestRedisEntraEndToEnd(t *testing.T) {
 		t.Fatalf("GET after re-auth: %q %v", v, err)
 	}
 }
+
+// logRecorder keeps the messages logged through its logger.
+type logRecorder struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (r *logRecorder) logger() *slog.Logger { return slog.New(recHandler{r}) }
+
+func (r *logRecorder) count(substr string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, m := range r.msgs {
+		if strings.Contains(m, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *logRecorder) all() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return strings.Join(r.msgs, "\n")
+}
+
+type recHandler struct{ r *logRecorder }
+
+func (recHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h recHandler) Handle(_ context.Context, rec slog.Record) error {
+	var b strings.Builder
+	b.WriteString(rec.Message)
+	rec.Attrs(func(a slog.Attr) bool { fmt.Fprintf(&b, " %s=%v", a.Key, a.Value); return true })
+	h.r.mu.Lock()
+	h.r.msgs = append(h.r.msgs, b.String())
+	h.r.mu.Unlock()
+	return nil
+}
+func (h recHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h recHandler) WithGroup(string) slog.Handler      { return h }
 
 // The user is checked for the type inside validateEntra, so a saved Entra
 // ID setup kept across a change of type is checked again.
@@ -544,6 +556,164 @@ func TestEntraUsernamePerType(t *testing.T) {
 		if (tc.want == nil && err != nil) || (tc.want != nil && !errors.Is(err, tc.want)) {
 			t.Errorf("%s user %q: %v, want %v", tc.typ, tc.user, err, tc.want)
 		}
+	}
+}
+
+// The refresh loop decides "no listeners, stop" and marks itself stopped in
+// one critical section: a connection that subscribes right after that
+// decision starts a new loop and gets its refreshes.
+func TestRedisRefreshLoopStopRace(t *testing.T) {
+	m := newMock(t)
+	m.SetExpiresIn(4*time.Minute + time.Second) // first refresh due in ~1 s
+	r := mockRegistry(t, m)
+	tok, _ := r.entraToken(entraConn(model.Redis, "", secretEntra(testObjectID)))
+	p := newRedisCredentials(tok, testObjectID, redisRefresh{lead: 4 * time.Minute, floor: 10 * time.Millisecond, retry: 50 * time.Millisecond}, nil)
+	defer p.Close()
+
+	late := &listener{}
+	subscribed := make(chan error, 1)
+	var once sync.Once
+	p.afterStop = func() {
+		// The loop has just seen no listeners: a connection subscribes now.
+		once.Do(func() {
+			_, _, err := p.Subscribe(late)
+			subscribed <- err
+		})
+	}
+	first := &listener{}
+	_, unsubscribe, err := p.Subscribe(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unsubscribe() // the loop finds no one at its first refresh
+	select {
+	case err := <-subscribed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the loop did not stop")
+	}
+	waitFor(t, "a refresh for the connection that subscribed as the loop stopped", func() bool { n, _ := late.count(); return n >= 1 })
+}
+
+// A failed refresh is logged once, not handed to every connection (go-redis
+// logs each one it gets).
+func TestRedisRefreshFailureLoggedOnce(t *testing.T) {
+	m := newMock(t)
+	m.SetExpiresIn(4*time.Minute + time.Second)
+	r := mockRegistry(t, m)
+	tok, _ := r.entraToken(entraConn(model.Redis, "", secretEntra(testObjectID)))
+	logs := &logRecorder{}
+	p := newRedisCredentials(tok, testObjectID, redisRefresh{lead: 4 * time.Minute, floor: 10 * time.Millisecond, retry: time.Hour}, logs.logger())
+	defer p.Close()
+	ls := []*listener{{}, {}, {}}
+	for _, l := range ls {
+		if _, _, err := p.Subscribe(l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.Fail(&entramock.ErrInvalidSecret)
+	waitFor(t, "the refresh failure", func() bool { return logs.count("could not refresh") >= 1 })
+	time.Sleep(100 * time.Millisecond)
+	if n := logs.count("could not refresh"); n != 1 || !strings.Contains(logs.all(), "AADSTS7000215") {
+		t.Fatalf("one failure, %d log lines: %s", n, logs.all())
+	}
+	for i, l := range ls {
+		if _, e := l.count(); e != 0 {
+			t.Fatalf("listener %d got %d errors: the failure goes to the log once", i, e)
+		}
+	}
+}
+
+// tlsMiniredis is a Redis over TLS with a certificate for 127.0.0.1, and a
+// registry hook that trusts it and records what the client writes.
+func tlsMiniredis(t *testing.T, r *Registry) (*miniredis.Miniredis, func() string) {
+	t.Helper()
+	cert, err := entramock.NewServerCertificate("127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair, err := tls.X509KeyPair(cert.CertPEM, cert.KeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mr, err := miniredis.RunTLS(&tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mr.Close)
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Cert.Raw}))
+	var mu sync.Mutex
+	wire := &bytes.Buffer{}
+	r.redisHook = func(o *redis.Options) {
+		o.TLSConfig.RootCAs = roots
+		tlsCfg := o.TLSConfig.Clone()
+		o.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			d := &tls.Dialer{Config: tlsCfg}
+			conn, err := d.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return recConn{conn, &mu, wire}, nil
+		}
+	}
+	return mr, func() string { mu.Lock(); defer mu.Unlock(); return wire.String() }
+}
+
+// The first Redis token is fetched within the connection test's context:
+// a slow Entra does not hold the test past its timeout.
+func TestRedisFirstTokenHonoursContext(t *testing.T) {
+	m := newMock(t)
+	m.SetTokenFunc(func(string, int) string { time.Sleep(3 * time.Second); return "late" })
+	r := mockRegistry(t, m)
+	mr, _ := tlsMiniredis(t, r)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := r.Test(ctx, entraConn(model.Redis, "rediss://127.0.0.1:"+mr.Port()+"/0", secretEntra(testObjectID)))
+	if took := time.Since(start); err == nil || took > 2*time.Second {
+		t.Fatalf("Test took %v (%v); the 300 ms context must bound the token fetch", took, err)
+	}
+}
+
+// A connection that fails to re-authenticate with the next token shows in
+// Comporta's log, with the connection's name and without the token.
+func TestRedisReauthFailureLogged(t *testing.T) {
+	m := newMock(t)
+	m.SetExpiresIn(4*time.Minute + time.Second)
+	r := mockRegistry(t, m)
+	r.redisRefresh = redisRefresh{lead: 4 * time.Minute, floor: 10 * time.Millisecond, retry: 50 * time.Millisecond}
+	logs := &logRecorder{}
+	r.logger = logs.logger()
+	mr, written := tlsMiniredis(t, r)
+	// Only the first token is ever accepted by the server.
+	m.SetTokenFunc(func(_ string, n int) string {
+		tok := fmt.Sprintf("tok-%d", n)
+		if n == 1 {
+			mr.RequireUserAuth(testObjectID, tok)
+		}
+		return tok
+	})
+	c := entraConn(model.Redis, "rediss://127.0.0.1:"+mr.Port()+"/0", secretEntra(testObjectID))
+	c.Name = "cache_azure"
+	client, err := r.Redis(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Ping(ctxTimeout(t)).Err(); err != nil {
+		t.Fatalf("first sign-in: %v", err)
+	}
+	waitFor(t, "the failed re-authentication in the log", func() bool {
+		_ = client.Ping(ctxTimeout(t)).Err()
+		return logs.count("re-authentication") >= 1
+	})
+	if all := logs.all(); !strings.Contains(all, "cache_azure") || strings.Contains(all, "tok-") {
+		t.Fatalf("log: %s", all)
+	}
+	if !strings.Contains(written(), "tok-2") {
+		t.Fatal("the client never sent AUTH with the second token")
 	}
 }
 

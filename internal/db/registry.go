@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"path/filepath"
 	"regexp"
@@ -34,6 +35,9 @@ type handle struct {
 	mongo       *mongo.Client
 	redis       *redis.Client
 	closers     []func() // run after the clients close (Entra ID token refresh)
+	// prime, when set, gets ready within the caller's context what the
+	// client would otherwise fetch without one (the first Redis token).
+	prime func(context.Context) error
 }
 
 func (h *handle) close() {
@@ -64,9 +68,18 @@ type Registry struct {
 	entraMu sync.Mutex
 	entra   EntraOptions
 
-	// For tests: Redis token refresh timing and a last look at the options.
+	// For tests: Redis token refresh timing, a last look at the options,
+	// and where the warnings go (nil: slog's default logger).
 	redisRefresh redisRefresh
 	redisHook    func(*redis.Options)
+	logger       *slog.Logger
+}
+
+func (r *Registry) log() *slog.Logger {
+	if r.logger != nil {
+		return r.logger
+	}
+	return slog.Default()
 }
 
 func NewRegistry(storePath string) *Registry {
@@ -219,6 +232,11 @@ func (r *Registry) Test(ctx context.Context, c model.Connection) error {
 		return err
 	}
 	defer h.close()
+	if h.prime != nil {
+		if err := h.prime(ctx); err != nil {
+			return err
+		}
+	}
 	switch {
 	case h.mongo != nil:
 		return h.mongo.Ping(ctx, nil)
