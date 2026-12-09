@@ -644,31 +644,53 @@ function pemProblem(pem) {
   return "";
 }
 
-// checkEntraField validates one Entra field and shows or clears its error.
-// Empty fields only count on submit, never just because focus left them.
-function checkEntraField(field, { submit = false, quiet = false } = {}) {
+// The checks of the Entra fields: each returns the problem with its value,
+// or "". An empty field only counts on submit, never just because focus
+// left it.
+const emptyProblem = (submit, message) => (submit ? message : "");
+
+// secretInput is where the secret is typed: the PEM box for a certificate.
+const secretInput = () => (credValue() === "certificate" ? $("#c-entra-cert") : $("#c-entra-secret"));
+
+function tenantProblem(submit) {
+  const v = $("#c-entra-tenant").value.trim();
+  if (!v) return emptyProblem(submit, t("valid.tenantEmpty"));
+  return GUID_RE.test(normalizeGuid(v)) || DOMAIN_RE.test(v) ? "" : t("valid.tenantInvalid");
+}
+
+function clientProblem(submit) {
+  const v = normalizeGuid($("#c-entra-client").value);
+  if (!v) return emptyProblem(submit, t("valid.clientEmpty"));
+  return GUID_RE.test(v) ? "" : t("valid.clientInvalid");
+}
+
+function userProblem(submit) {
   const type = $("#c-type").value;
-  let problem = "";
-  if (field === "entra.tenant_id") {
-    const v = $("#c-entra-tenant").value.trim();
-    if (!v) problem = submit ? t("valid.tenantEmpty") : "";
-    else if (!GUID_RE.test(normalizeGuid(v)) && !DOMAIN_RE.test(v)) problem = t("valid.tenantInvalid");
-  } else if (field === "entra.client_id") {
-    const v = normalizeGuid($("#c-entra-client").value);
-    if (!v) problem = submit ? t("valid.clientEmpty") : "";
-    else if (!GUID_RE.test(v)) problem = t("valid.clientInvalid");
-  } else if (field === "entra.username") {
-    const tx = entraTexts(type);
-    if (tx.none) return true;
-    const v = $("#c-entra-user").value.trim();
-    if (!v) problem = submit ? tx.userEmpty : "";
-    else if (type === "redis" && !GUID_RE.test(normalizeGuid(v))) problem = t("valid.objectId");
-  } else if (field === "entra.secret") {
-    const cert = credValue() === "certificate";
-    const v = (cert ? $("#c-entra-cert") : $("#c-entra-secret")).value.trim();
-    if (!v) problem = submit && !secretSaved() ? t(cert ? "valid.certEmpty" : "valid.secretEmpty") : "";
-    else if (cert) problem = pemProblem(v);
-  }
+  const tx = entraTexts(type);
+  if (tx.none) return ""; // SQL Server: no user
+  const v = $("#c-entra-user").value.trim();
+  if (!v) return emptyProblem(submit, tx.userEmpty);
+  return type === "redis" && !GUID_RE.test(normalizeGuid(v)) ? t("valid.objectId") : "";
+}
+
+function secretProblem(submit) {
+  const cert = credValue() === "certificate";
+  const v = secretInput().value.trim();
+  if (v) return cert ? pemProblem(v) : "";
+  if (!submit || secretSaved()) return "";
+  return t(cert ? "valid.certEmpty" : "valid.secretEmpty");
+}
+
+const ENTRA_CHECKS = {
+  "entra.tenant_id": tenantProblem,
+  "entra.client_id": clientProblem,
+  "entra.username": userProblem,
+  "entra.secret": secretProblem,
+};
+
+// checkEntraField validates one Entra field and shows or clears its error.
+function checkEntraField(field, { submit = false, quiet = false } = {}) {
+  const problem = ENTRA_CHECKS[field](submit);
   if (problem && quiet) return false;
   setFieldError(field, problem);
   return !problem;
@@ -685,34 +707,32 @@ function validateEntra() {
 }
 
 function entraBody(type) {
-  const cert = credValue() === "certificate";
   return {
     tenant_id: $("#c-entra-tenant").value.trim(),
     client_id: normalizeGuid($("#c-entra-client").value),
     credential: credValue(),
-    secret: (cert ? $("#c-entra-cert") : $("#c-entra-secret")).value.trim(),
+    secret: secretInput().value.trim(),
     username: entraTexts(type).none ? "" : $("#c-entra-user").value.trim(),
   };
 }
 
-function loadPemFile(file) {
+async function loadPemFile(file) {
   if (file.size > PEM_MAX_BYTES) {
     setFieldError("entra.secret", t("valid.fileTooBig"));
     return $("#c-entra-cert").focus();
   }
-  const reader = new FileReader();
-  reader.addEventListener("load", () => {
-    $("#c-entra-cert").value = String(reader.result).trim();
-    $("#c-entra-file-name").textContent = t("entra.fileLoaded", { name: file.name });
-    state.formDirty = true;
-    clearTest();
-    if (!checkEntraField("entra.secret")) $("#c-entra-cert").focus();
-  });
-  reader.addEventListener("error", () => {
+  let text;
+  try {
+    text = await file.text();
+  } catch {
     setFieldError("entra.secret", t("valid.fileRead"));
-    $("#c-entra-cert").focus();
-  });
-  reader.readAsText(file);
+    return $("#c-entra-cert").focus();
+  }
+  $("#c-entra-cert").value = text.trim();
+  $("#c-entra-file-name").textContent = t("entra.fileLoaded", { name: file.name });
+  state.formDirty = true;
+  clearTest();
+  if (!checkEntraField("entra.secret")) $("#c-entra-cert").focus();
 }
 
 function onTypeChange() {
@@ -891,7 +911,7 @@ for (const [id, field] of Object.entries(ENTRA_INPUTS)) {
 $("#c-entra-load").addEventListener("click", () => $("#c-entra-file").click());
 $("#c-entra-file").addEventListener("change", (e) => {
   const file = e.target.files?.[0];
-  if (file) loadPemFile(file);
+  if (file) void loadPemFile(file);
   e.target.value = ""; // choosing the same file again reads it again
 });
 
