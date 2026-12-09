@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -11,6 +12,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -592,16 +595,16 @@ func TestServerOfConnectionString(t *testing.T) {
 		{model.Redis, "rediss://cache:6380/0", "rediss://cache:notaport/0", false},
 	}
 	for _, tc := range cases {
-		if got := SameServer(tc.typ, tc.a, tc.typ, tc.b); got != tc.same {
-			sa, ea := Server(tc.typ, tc.a)
-			sb, eb := Server(tc.typ, tc.b)
+		if got := SameEntraServer(tc.typ, tc.a, tc.typ, tc.b); got != tc.same {
+			sa, ea := EntraServer(tc.typ, tc.a)
+			sb, eb := EntraServer(tc.typ, tc.b)
 			t.Errorf("%s %q vs %q: same=%v, want %v (%q %v / %q %v)", tc.typ, tc.a, tc.b, got, tc.same, sa, ea, sb, eb)
 		}
 	}
-	if SameServer(model.Postgres, "postgres://h/db", model.MySQL, "postgres://h/db") {
+	if SameEntraServer(model.Postgres, "postgres://h/db", model.MySQL, "postgres://h/db") {
 		t.Error("another type is never the same server")
 	}
-	if _, err := Server(model.SQLite, "/x.db"); err == nil {
+	if _, err := EntraServer(model.SQLite, "/x.db"); err == nil {
 		t.Error("a type without Entra ID has no server to compare")
 	}
 }
@@ -778,6 +781,99 @@ func TestEntraDSNExamplesValid(t *testing.T) {
 		}
 		if err := r.Validate(entraConn(typ, info.EntraDSNExample, secretEntra(user))); err != nil {
 			t.Errorf("%s example %q: %v", typ, info.EntraDSNExample, err)
+		}
+	}
+}
+
+// The server a saved secret is tied to is the one the sign-in connects to:
+// both come from the same parse, even for strings two parsers read
+// differently. (pgx ends the user info at the first '@' before a '/', so
+// the first string below is legit.example.com to pgx and evil.example.com
+// to net/url, which used to re-encode it when adding sslmode.)
+func TestEntraServerIsWhereItConnects(t *testing.T) {
+	cases := []struct {
+		typ model.DBType
+		dsn string
+	}{
+		{model.Postgres, "postgres://evil.example.com?a=@legit.example.com:5432/db"},
+		{model.Postgres, "postgres://evil.example.com?a=@legit.example.com:5432/db?application_name=x"},
+		{model.Postgres, "postgres://legit.example.com/db?"},
+		{model.Postgres, "postgres://u@legit.example.com,evil.example.com:5433/db"},
+		{model.Postgres, "host=legit.example.com dbname=db"},
+		{model.MySQL, "mysql://legit.example.com:3306/db?tls=true"},
+		{model.MySQL, "tcp(legit.example.com:3306)/db"},
+		{model.SQLServer, "sqlserver://evil.example.com?a=@legit.example.com"},
+		{model.SQLServer, "sqlserver://legit.example.com?database=db#frag"},
+		{model.SQLServer, "server=legit.example.com;database=db"},
+		{model.Redis, "rediss://u@legit.example.com:6380/0"},
+	}
+	for _, tc := range cases {
+		got, err := EntraServer(tc.typ, tc.dsn)
+		if want := strings.Join(entraConnectsTo(t, tc.typ, tc.dsn), ","); err != nil || got != want {
+			t.Errorf("%s %q: compared %q (%v), connects to %q", tc.typ, tc.dsn, got, err, want)
+		}
+	}
+	// The case from the review: against a saved legit.example.com it is the
+	// same server, and that is where the pool goes.
+	cfg, err := postgresEntraConfig("postgres://evil.example.com?a=@legit.example.com:5432/db")
+	if err != nil || cfg.Host != "legit.example.com" || !SameEntraServer(model.Postgres, "postgres://legit.example.com:5432/db", model.Postgres, "postgres://evil.example.com?a=@legit.example.com:5432/db") {
+		t.Fatalf("host %q %v", cfg.Host, err)
+	}
+}
+
+// entraConnectsTo lists the servers in the config the sign-in connects with.
+func entraConnectsTo(t *testing.T, typ model.DBType, dsn string) []string {
+	t.Helper()
+	var hosts []string
+	switch typ {
+	case model.Postgres:
+		cfg, err := postgresEntraConfig(dsn)
+		if err != nil {
+			t.Fatalf("%q: %v", dsn, err)
+		}
+		hosts = append(hosts, hostPort(cfg.Host, strconv.Itoa(int(cfg.Port))))
+		for _, f := range cfg.Fallbacks {
+			hosts = append(hosts, hostPort(f.Host, strconv.Itoa(int(f.Port))))
+		}
+	case model.MySQL:
+		cfg, err := mysqlEntraConfig(dsn)
+		if err != nil {
+			t.Fatalf("%q: %v", dsn, err)
+		}
+		hosts = append(hosts, cfg.Net+":"+strings.ToLower(cfg.Addr))
+	case model.SQLServer:
+		p, err := sqlserverEntraConfig(dsn)
+		if err != nil {
+			t.Fatalf("%q: %v", dsn, err)
+		}
+		hosts = append(hosts, hostPort(p.Host, strconv.FormatUint(cmp.Or(p.Port, 1433), 10)))
+	case model.Redis:
+		opts, err := redisEntraOptions(dsn)
+		if err != nil {
+			t.Fatalf("%q: %v", dsn, err)
+		}
+		hosts = append(hosts, opts.Network+":"+strings.ToLower(opts.Addr))
+	}
+	slices.Sort(hosts)
+	return slices.Compact(hosts)
+}
+
+func TestWithPGSSLMode(t *testing.T) {
+	cases := map[string]string{
+		"postgres://h/db":                   "postgres://h/db?sslmode=verify-full",
+		"postgres://h/db?":                  "postgres://h/db?sslmode=verify-full",
+		"postgres://h/db?a=1":               "postgres://h/db?a=1&sslmode=verify-full",
+		"postgres://h/db?a=1&":              "postgres://h/db?a=1&sslmode=verify-full",
+		"postgres://h/db?sslmode=disable":   "postgres://h/db?sslmode=disable",
+		"postgres://h/db?%73slmode=disable": "postgres://h/db?%73slmode=disable",
+		"postgres://u?x@h/db":               "postgres://u?x@h/db?sslmode=verify-full",
+		"postgres://h/db?a=b%26c":           "postgres://h/db?a=b%26c&sslmode=verify-full",
+		"host=h dbname=db":                  "host=h dbname=db sslmode=verify-full",
+		"host=h dbname=db SSLMode=require":  "host=h dbname=db SSLMode=require",
+	}
+	for in, want := range cases {
+		if got := withPGSSLMode(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
 		}
 	}
 }

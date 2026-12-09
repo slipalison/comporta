@@ -168,26 +168,79 @@ func entraError(err error) error {
 	return &EntraTokenError{Msg: strings.TrimSpace(msg), Err: err}
 }
 
-func setQueryParam(dsn, key, value string) (string, error) {
-	u, err := url.Parse(dsn)
-	if err != nil {
-		return "", err
-	}
-	q := u.Query()
-	q.Set(key, value)
-	u.RawQuery = q.Encode()
-	return u.String(), nil
-}
-
 func isURL(dsn string) bool {
 	scheme, _, ok := strings.Cut(dsn, "://")
 	return ok && !strings.ContainsAny(scheme, " =;")
 }
 
+// An Entra ID connection string is parsed once, by its driver, into the
+// config Comporta connects with. The TLS checks and the server a saved
+// secret is tied to (EntraServer) are read from that same config: a second
+// parser (net/url, say) could see another host in the same string. Defaults
+// are added as text for the same reason, never by re-encoding the string.
+
 var (
 	pgKVSSLMode  = regexp.MustCompile(`(?i)(?:^|\s)sslmode\s*=`)
 	pgKVPassword = regexp.MustCompile(`(?i)(?:^|\s)password\s*=`)
 )
+
+const pgVerifyFull = "sslmode=verify-full"
+
+// postgresEntraParse is the config pgx connects with: the connection string
+// with sslmode=verify-full added when it sets no sslmode.
+func postgresEntraParse(dsn string) (*pgx.ConnConfig, error) {
+	return pgx.ParseConfig(withPGSSLMode(dsn))
+}
+
+// withPGSSLMode adds sslmode=verify-full to a connection string that has no
+// sslmode. In a URL the query is found the way pgx finds it: after the user
+// info, which pgx ends at the first '@' before any '/'.
+func withPGSSLMode(dsn string) string {
+	if !isURL(dsn) {
+		if pgKVSSLMode.MatchString(dsn) {
+			return dsn
+		}
+		return strings.TrimSpace(dsn) + " " + pgVerifyFull
+	}
+	_, rest, _ := strings.Cut(dsn, "://")
+	if i := strings.IndexAny(rest, "@/"); i >= 0 && rest[i] == '@' {
+		rest = rest[i+1:]
+	}
+	_, query, hasQuery := strings.Cut(rest, "?")
+	switch {
+	case !hasQuery:
+		return dsn + "?" + pgVerifyFull
+	case pgQueryHas(query, "sslmode"):
+		return dsn
+	case query == "" || strings.HasSuffix(query, "&"):
+		return dsn + pgVerifyFull
+	}
+	return dsn + "&" + pgVerifyFull
+}
+
+func pgQueryHas(query, key string) bool {
+	for pair := range strings.SplitSeq(query, "&") {
+		k, _, _ := strings.Cut(pair, "=")
+		if k, err := url.QueryUnescape(k); err == nil && k == key {
+			return true
+		}
+	}
+	return false
+}
+
+// pgHasPassword reports a password in the connection string. Only to tell
+// the user: the token replaces any password before each sign-in.
+func pgHasPassword(dsn string) bool {
+	if !isURL(dsn) {
+		return pgKVPassword.MatchString(dsn)
+	}
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return false
+	}
+	_, has := u.User.Password()
+	return has || u.Query().Has("password")
+}
 
 // postgresEntraConfig parses a PostgreSQL connection string for Entra ID:
 // no password, and TLS with the server's certificate checked against its
@@ -195,28 +248,10 @@ var (
 // is a bearer credential: sent to a server that is not checked, whoever sits
 // in the middle could use it.
 func postgresEntraConfig(dsn string) (*pgx.ConnConfig, error) {
-	if isURL(dsn) {
-		u, err := url.Parse(dsn)
-		if err != nil {
-			return nil, err
-		}
-		if _, hasPass := u.User.Password(); hasPass || u.Query().Has("password") {
-			return nil, ErrEntraDSNPassword
-		}
-		if !u.Query().Has("sslmode") {
-			if dsn, err = setQueryParam(dsn, "sslmode", "verify-full"); err != nil {
-				return nil, err
-			}
-		}
-	} else {
-		if pgKVPassword.MatchString(dsn) {
-			return nil, ErrEntraDSNPassword
-		}
-		if !pgKVSSLMode.MatchString(dsn) {
-			dsn = strings.TrimSpace(dsn) + " sslmode=verify-full"
-		}
+	if pgHasPassword(dsn) {
+		return nil, ErrEntraDSNPassword
 	}
-	cfg, err := pgx.ParseConfig(dsn)
+	cfg, err := postgresEntraParse(dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -294,49 +329,76 @@ func mysqlBeforeConnect(tok entraToken, user string) func(context.Context, *mysq
 	}
 }
 
+// sqlserverEntraParse is the config the SQL Server driver connects with:
+// the connection string with encrypt=true added when it has no encrypt
+// (without it the driver also trusts any certificate).
+func sqlserverEntraParse(dsn string) (msdsn.Config, error) {
+	p, err := msdsn.Parse(dsn)
+	if err != nil {
+		return p, err
+	}
+	if _, ok := p.Parameters[msdsn.Encrypt]; ok {
+		return p, nil
+	}
+	return msdsn.Parse(withMSSQLEncrypt(dsn))
+}
+
+func withMSSQLEncrypt(dsn string) string {
+	const encrypt = msdsn.Encrypt + "=true"
+	if !isURL(dsn) { // ADO (key=value;...) and odbc:
+		return strings.TrimRight(strings.TrimSpace(dsn), ";") + ";" + encrypt
+	}
+	// The driver reads a URL with net/url: the query ends at a fragment.
+	base, frag, hasFrag := strings.Cut(dsn, "#")
+	switch {
+	case !strings.Contains(base, "?"):
+		base += "?" + encrypt
+	case strings.HasSuffix(base, "?") || strings.HasSuffix(base, "&"):
+		base += encrypt
+	default:
+		base += "&" + encrypt
+	}
+	if hasFrag {
+		base += "#" + frag
+	}
+	return base
+}
+
 // sqlserverEntraConfig parses a SQL Server connection string for Entra ID:
 // no user or password (the token carries the identity), encrypted
 // (encrypt=true when it is not set) and the server's certificate verified.
 func sqlserverEntraConfig(dsn string) (msdsn.Config, error) {
-	p, err := msdsn.Parse(dsn)
+	p, err := sqlserverEntraParse(dsn)
 	if err != nil {
 		return p, err
 	}
 	if p.User != "" || p.Password != "" {
 		return p, ErrEntraDSNPassword
 	}
-	if v, ok := p.Parameters[msdsn.Encrypt]; ok {
-		if p.Encryption == msdsn.EncryptionOff || p.Encryption == msdsn.EncryptionDisabled {
-			return p, fmt.Errorf("%w: encrypt=%s (use true or strict, or leave it out)", ErrEntraTLS, v)
-		}
-	} else {
-		// Without encrypt the driver also trusts any certificate.
-		switch {
-		case isURL(dsn):
-			dsn, err = setQueryParam(dsn, msdsn.Encrypt, "true")
-			if err != nil {
-				return p, err
-			}
-		default: // ADO (key=value;...) and odbc:
-			dsn = strings.TrimRight(strings.TrimSpace(dsn), ";") + ";encrypt=true"
-		}
-		if p, err = msdsn.Parse(dsn); err != nil {
-			return p, err
-		}
-	}
-	// As the driver read it, whatever the spelling (TrustServerCertificate,
-	// "trust server certificate", yes, 1...). A pinned serverCertificate
-	// still checks the certificate.
-	if p.TrustServerCertificate || p.TLSConfig == nil {
-		return p, fmt.Errorf("%w: TrustServerCertificate=true skips checking the server's certificate (leave it out)", ErrEntraTLS)
-	}
-	return p, nil
+	return p, mssqlVerifiesServer(p)
 }
+
+// mssqlVerifiesServer judges the TLS settings as the driver read them,
+// whatever the spelling (TrustServerCertificate, "trust server
+// certificate", yes, 1...). A pinned serverCertificate still checks the
+// certificate.
+func mssqlVerifiesServer(p msdsn.Config) error {
+	switch {
+	case p.Encryption != msdsn.EncryptionRequired && p.Encryption != msdsn.EncryptionStrict:
+		return fmt.Errorf("%w: encrypt=%s (use true or strict, or leave it out)", ErrEntraTLS, p.Parameters[msdsn.Encrypt])
+	case p.TrustServerCertificate || p.TLSConfig == nil:
+		return fmt.Errorf("%w: TrustServerCertificate=true skips checking the server's certificate (leave it out)", ErrEntraTLS)
+	}
+	return nil
+}
+
+// redisEntraParse is the config go-redis connects with.
+func redisEntraParse(dsn string) (*redis.Options, error) { return redis.ParseURL(dsn) }
 
 // redisEntraOptions parses a Redis URL for Entra ID: rediss:// (Azure Redis
 // only takes TLS) with the certificate verified, and no password.
 func redisEntraOptions(dsn string) (*redis.Options, error) {
-	opts, err := redis.ParseURL(dsn)
+	opts, err := redisEntraParse(dsn)
 	if err != nil {
 		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(dsn)), "rediss://") {
 			return nil, fmt.Errorf("%w: use a rediss:// URL", ErrEntraTLS)

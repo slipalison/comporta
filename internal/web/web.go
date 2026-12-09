@@ -317,7 +317,7 @@ func (s *Server) validateDSN(c model.Connection) error {
 // admin could have Comporta hand the service principal's token to any host.
 func applyAuth(auth *string, in *entraInput, t model.DBType, saved model.Connection, c *model.Connection) error {
 	if auth == nil {
-		if c.Auth == model.AuthEntra && !db.SameServer(saved.Type, saved.DSN, t, c.DSN) {
+		if c.Auth == model.AuthEntra && !db.SameEntraServer(saved.Type, saved.DSN, t, c.DSN) {
 			return errSecretAgain()
 		}
 		return nil
@@ -363,7 +363,7 @@ func applyAuth(auth *string, in *entraInput, t model.DBType, saved model.Connect
 			return &fieldError{Field: "entra.secret", Code: "entra_secret_required",
 				Msg: "enter the client secret, or the certificate PEM with its private key"}
 		}
-		if !db.SameServer(saved.Type, saved.DSN, t, c.DSN) {
+		if !db.SameEntraServer(saved.Type, saved.DSN, t, c.DSN) {
 			return errSecretAgain()
 		}
 		e.Secret = old.Secret
