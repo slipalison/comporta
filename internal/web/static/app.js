@@ -68,6 +68,11 @@ class ApiError extends Error {
   }
 }
 
+// testError is a failed connection test as an ApiError: POST /api/test
+// answers 200 {ok: false}, and a validation error also carries the field,
+// code and params a 400 would.
+const testError = (res) => new ApiError(res.error, res.field, 200, res.code, res.params);
+
 async function api(method, path, body) {
   const opts = { method, headers: {} };
   if (body !== undefined) {
@@ -484,7 +489,7 @@ async function testSaved(c, button) {
   try {
     const r = await api("POST", "api/test", { id: c.id, type: c.type, database: c.database, ...savedAuth(c) });
     if (r.ok) toast(t("toast.testOk", { name: c.name, ms: fmtDuration(r.ms) }));
-    else toast(t("toast.testFail", { name: c.name, msg: r.error }), { error: true });
+    else toast(t("toast.testFail", { name: c.name, msg: testError(r).localized }), { error: true });
   } catch (err) {
     toast(err.localized, { error: true });
   } finally {
@@ -914,9 +919,9 @@ $("#test-btn").addEventListener("click", async () => {
   r.innerHTML = `<span class="spinner" aria-hidden="true"></span>${esc(t("form.testing"))}`;
   try {
     const res = await api("POST", "api/test", { id: state.editing?.id || 0, type: b.type, dsn: b.dsn, database: b.database, auth: b.auth, ...(b.entra ? { entra: b.entra } : {}) });
-    r.className = "test-result " + (res.ok ? "is-ok" : "is-error");
-    if (res.ok) showMessage(r, "ok", t("form.testOk", { ms: fmtDuration(res.ms) }));
-    else showMessage(r, "error", res.error);
+    if (!res.ok) throw testError(res);
+    r.className = "test-result is-ok";
+    showMessage(r, "ok", t("form.testOk", { ms: fmtDuration(res.ms) }));
   } catch (err) {
     // A validation error points at a field; anything else shows here.
     if (err.field && setFieldError(err.field, err.localized)) {
@@ -949,6 +954,7 @@ form.addEventListener("submit", async (e) => {
     else await api("POST", "api/connections", body);
     state.formDirty = false;
     dlg.close();
+    clearSecrets();
     toast(t(state.editing ? "toast.updated" : "toast.created", { name: body.name }));
     await loadConnections();
     void loadStats();
@@ -976,7 +982,16 @@ async function closeForm() {
   dlg.close();
 }
 
+// clearSecrets empties what the form must not keep once closed: the
+// connection string and the Entra ID secret or PEM, write-only like on the
+// server. A closed dialog is still in the page.
+function clearSecrets() {
+  for (const id of ["c-dsn", "c-entra-secret", "c-entra-cert", "c-entra-file"]) $(`#${id}`).value = "";
+  $("#c-entra-file-name").textContent = "";
+}
+
 for (const b of $$("[data-close]", dlg)) b.addEventListener("click", closeForm);
+dlg.addEventListener("close", clearSecrets);
 dlg.addEventListener("cancel", (e) => {
   e.preventDefault();
   void closeForm();
