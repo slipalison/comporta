@@ -288,6 +288,15 @@ func (s *Server) validateDSN(c model.Connection) error {
 	case errors.Is(err, db.ErrEntraTLS):
 		return &fieldError{Field: "dsn", Code: "entra_tls", Params: example,
 			Msg: err.Error() + "; e.g. " + info.EntraDSNExample}
+	case errors.Is(err, db.ErrEntraUsername):
+		msg := "enter the database user created for the service principal"
+		if c.Type == model.Redis {
+			msg = "enter the Object ID of the service principal (Enterprise applications in the Entra admin center)"
+		}
+		return &fieldError{Field: "entra.username", Code: "entra_username_required", Msg: msg}
+	case errors.Is(err, db.ErrEntraObjectID):
+		return &fieldError{Field: "entra.username", Code: "entra_object_id",
+			Msg: "on Redis the user is the Object ID of the service principal: a GUID"}
 	case errors.Is(err, db.ErrEntraCertificate):
 		return &fieldError{Field: "entra.secret", Code: "entra_certificate", Msg: err.Error()}
 	case errors.Is(err, db.ErrEntraUnsupported):

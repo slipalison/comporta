@@ -67,6 +67,8 @@ var (
 	ErrEntraMissing     = errors.New("the Microsoft Entra ID settings are missing")
 	ErrEntraDSNPassword = errors.New("with Microsoft Entra ID the connection string must not have a user or password: the access token is the password")
 	ErrEntraTLS         = errors.New("the connection must use TLS with the server's certificate verified: Microsoft Entra ID sends the access token as the password")
+	ErrEntraUsername    = errors.New("enter the database user created for the service principal")
+	ErrEntraObjectID    = errors.New("on Redis the user is the Object ID of the service principal: a GUID")
 	ErrEntraCertificate = errors.New("the certificate must be a PEM with the certificate and its unencrypted RSA private key")
 )
 
@@ -377,7 +379,37 @@ func validateEntra(c model.Connection) error {
 	case model.Redis:
 		_, err = redisEntraOptions(c.DSN)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return checkEntraUsername(c.Type, c.Entra.Username)
+}
+
+var objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// checkEntraUsername checks the user for the type, every time the
+// connection is validated: a saved Entra ID setup kept across a change of
+// type is checked for the new one. SQL Server takes no user (the token says
+// who the app is); PostgreSQL and MySQL need the database user; Redis the
+// Object ID of the service principal.
+func checkEntraUsername(t model.DBType, user string) error {
+	user = strings.TrimSpace(user)
+	switch t {
+	case model.SQLServer:
+		return nil
+	case model.Redis:
+		if user == "" {
+			return fmt.Errorf("%w: the Object ID of the service principal", ErrEntraUsername)
+		}
+		if !objectIDRe.MatchString(user) {
+			return ErrEntraObjectID
+		}
+	default:
+		if user == "" {
+			return ErrEntraUsername
+		}
+	}
+	return nil
 }
 
 // entraToken returns the token source for a connection, with a credential

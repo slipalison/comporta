@@ -408,3 +408,18 @@ func TestEntraTestEndpoint(t *testing.T) {
 	msg := fmt.Sprint(res["error"])
 	failIf(t, res["ok"] != false || !strings.HasPrefix(msg, "Entra ID: could not get a token: AADSTS7000215") || strings.Contains(msg, "\n"), "wrong secret: %v", res)
 }
+
+// A stored Entra ID setup is checked for its type on every save: a user
+// that does not fit the type (a role name on Redis) is refused even when the
+// form keeps the sign-in.
+func TestEntraUsernameCheckedOnKeptSignIn(t *testing.T) {
+	e := newEnv(t)
+	c := model.Connection{Name: "cache", Type: model.Redis, DSN: "rediss://c:6380/0", Enabled: true, MaxRows: 100, TimeoutSec: 30,
+		Auth: model.AuthEntra, Entra: &model.Entra{TenantID: tenantGUID, ClientID: clientGUID, Credential: "secret", Secret: "s", Username: "comporta-app"}}
+	failIf(t, e.st.CreateConnection(context.Background(), &c) != nil, "store")
+	rec := e.do(t, http.MethodPut, "/api/connections/"+itoa(c.ID), `{"name":"cache","type":"redis","description":"x"}`)
+	got := decodeBody[apiError](t, rec)
+	failIf(t, rec.Code != http.StatusBadRequest || got.Code != "entra_object_id" || got.Field != "entra.username", "kept sign-in: %d %s", rec.Code, rec.Body.String())
+	res := decodeBody[map[string]any](t, e.do(t, http.MethodPost, "/api/test", `{"id":`+itoa(c.ID)+`,"type":"redis"}`))
+	failIf(t, res["ok"] != false || res["code"] != "entra_object_id", "test: %v", res)
+}

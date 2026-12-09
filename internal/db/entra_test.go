@@ -520,6 +520,33 @@ func TestRedisEntraEndToEnd(t *testing.T) {
 	}
 }
 
+// The user is checked for the type inside validateEntra, so a saved Entra
+// ID setup kept across a change of type is checked again.
+func TestEntraUsernamePerType(t *testing.T) {
+	r := NewRegistry("")
+	cases := []struct {
+		typ  model.DBType
+		dsn  string
+		user string
+		want error
+	}{
+		{model.Postgres, "postgres://h/db", "", ErrEntraUsername},
+		{model.Postgres, "postgres://h/db", "comporta-app", nil},
+		{model.MySQL, "mysql://h/db", "  ", ErrEntraUsername},
+		{model.Redis, "rediss://h:6380/0", "", ErrEntraUsername},
+		{model.Redis, "rediss://h:6380/0", "comporta-app", ErrEntraObjectID}, // a PostgreSQL role kept on Redis
+		{model.Redis, "rediss://h:6380/0", testObjectID, nil},
+		{model.SQLServer, "sqlserver://h?database=db", "", nil}, // the token says who the app is
+		{model.SQLServer, "sqlserver://h?database=db", "ignored", nil},
+	}
+	for _, tc := range cases {
+		err := r.Validate(entraConn(tc.typ, tc.dsn, secretEntra(tc.user)))
+		if (tc.want == nil && err != nil) || (tc.want != nil && !errors.Is(err, tc.want)) {
+			t.Errorf("%s user %q: %v, want %v", tc.typ, tc.user, err, tc.want)
+		}
+	}
+}
+
 // The connection string the form shows as the example for Entra ID passes
 // the Entra ID checks of its type.
 func TestEntraDSNExamplesValid(t *testing.T) {
