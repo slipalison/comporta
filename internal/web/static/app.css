@@ -341,7 +341,7 @@ textarea { resize: vertical; min-height: 64px; line-height: 1.45; }
 select { cursor: pointer; }
 input:focus-visible, select:focus-visible, textarea:focus-visible { outline-offset: 0; border-color: var(--focus); }
 input[aria-invalid="true"], textarea[aria-invalid="true"] { border-color: var(--danger); border-width: 2px; }
-#c-dsn, #c-name, .mono { font-family: var(--mono); font-size: 0.9375rem; }
+#c-dsn, #c-name, input.mono, textarea.mono { font-family: var(--mono); font-size: 0.9375rem; }
 .input-icon { position: relative; }
 .input-icon .icon { position: absolute; left: var(--s3); top: 50%; transform: translateY(-50%); color: var(--muted); }
 .input-icon input { padding-left: 40px; }

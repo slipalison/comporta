@@ -335,19 +335,17 @@
         <div class="entra" id="entra-fields" role="group" aria-labelledby="entra-title" hidden>
           <p class="entra-title" id="entra-title" data-i18n="entra.title">Service principal</p>
           <p class="hint entra-help"><span id="entra-help"></span> <a href="https://github.com/slipalison/comporta/blob/main/docs/ENTRA.md" target="_blank" rel="noopener" data-i18n="entra.docs">Setup guide</a></p>
-          <div class="field-row">
-            <div class="field">
-              <label for="c-entra-tenant" data-i18n="entra.tenant">Tenant ID</label>
-              <p class="hint" id="c-entra-tenant-hint" data-i18n="entra.tenantHint"></p>
-              <input type="text" id="c-entra-tenant" class="mono" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="c-entra-tenant-hint c-entra-tenant-err">
-              <p class="field-error" id="c-entra-tenant-err" hidden></p>
-            </div>
-            <div class="field">
-              <label for="c-entra-client" data-i18n="entra.client">Client ID</label>
-              <p class="hint" id="c-entra-client-hint" data-i18n="entra.clientHint"></p>
-              <input type="text" id="c-entra-client" class="mono" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="c-entra-client-hint c-entra-client-err">
-              <p class="field-error" id="c-entra-client-err" hidden></p>
-            </div>
+          <div class="field">
+            <label for="c-entra-tenant" data-i18n="entra.tenant">Tenant ID</label>
+            <p class="hint" id="c-entra-tenant-hint" data-i18n="entra.tenantHint"></p>
+            <input type="text" id="c-entra-tenant" class="mono" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="c-entra-tenant-hint c-entra-tenant-err">
+            <p class="field-error" id="c-entra-tenant-err" hidden></p>
+          </div>
+          <div class="field">
+            <label for="c-entra-client" data-i18n="entra.client">Client ID</label>
+            <p class="hint" id="c-entra-client-hint" data-i18n="entra.clientHint"></p>
+            <input type="text" id="c-entra-client" class="mono" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="c-entra-client-hint c-entra-client-err">
+            <p class="field-error" id="c-entra-client-err" hidden></p>
           </div>
 
           <fieldset class="choice choice-inline" id="entra-cred-field">
