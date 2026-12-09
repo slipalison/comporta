@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,7 +16,11 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
+
 	"github.com/slipalison/comporta/internal/db"
+	"github.com/slipalison/comporta/internal/entramock"
 	"github.com/slipalison/comporta/internal/model"
 	"github.com/slipalison/comporta/internal/store"
 )
@@ -23,6 +28,7 @@ import (
 type env struct {
 	h       http.Handler
 	st      *store.Store
+	reg     *db.Registry
 	target  string
 	changes int
 }
@@ -44,7 +50,7 @@ func newEnv(t *testing.T) *env {
 	_ = tdb.Close()
 	reg := db.NewRegistry(st.Path)
 	t.Cleanup(reg.Close)
-	e := &env{st: st, target: target}
+	e := &env{st: st, target: target, reg: reg}
 	srv := New(st, reg, "admin", "s3nha", Meta{Version: "test", RetentionDays: 30, MaxRowsCap: 500, Clients: []string{"claude-code"}},
 		func() { e.changes++ })
 	e.h = srv.Handler()
@@ -240,4 +246,159 @@ func failIf(t *testing.T, bad bool, format string, args ...any) {
 	if bad {
 		t.Fatalf(format, args...)
 	}
+}
+
+const (
+	tenantGUID = "72f988bf-86f1-41af-91ab-2d7cd011db47"
+	clientGUID = "11111111-2222-3333-4444-555555555555"
+	objectGUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+)
+
+func entraBody(typ, dsn, credential, secret, username string) string {
+	b, _ := json.Marshal(map[string]any{
+		"name": "az_" + typ, "type": typ, "dsn": dsn, "auth": "entra",
+		"entra": map[string]string{"tenant_id": tenantGUID, "client_id": clientGUID, "credential": credential,
+			"secret": secret, "username": username},
+	})
+	return string(b)
+}
+
+func TestEntraValidation(t *testing.T) {
+	e := newEnv(t)
+	cert, err := entramock.NewCertificate("comporta")
+	failIf(t, err != nil, "%v", err)
+	encrypted := string(cert.CertPEM) + "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIBvTBXBgkqhkiG9w0BBQ0wSjApBgkqhkiG9w0BBQwwHAQI\n-----END ENCRYPTED PRIVATE KEY-----\n"
+	pg := "postgres://srv.postgres.database.azure.com/db"
+	cases := []struct{ name, body, field, code string }{
+		{"auth value", `{"name":"a1","type":"postgres","dsn":"` + pg + `","auth":"kerberos"}`, "auth", "entra_unsupported"},
+		{"type", entraBody("sqlite", "/x.db", "secret", "s", "u"), "auth", "entra_unsupported"},
+		{"tenant", strings.Replace(entraBody("postgres", pg, "secret", "s", "u"), tenantGUID, "not a tenant!", 1), "entra.tenant_id", "entra_tenant"},
+		{"client id", strings.Replace(entraBody("postgres", pg, "secret", "s", "u"), clientGUID, "my-app", 1), "entra.client_id", "entra_client_id"},
+		{"credential", entraBody("postgres", pg, "password", "s", "u"), "entra.credential", "entra_credential"},
+		{"secret", entraBody("postgres", pg, "secret", "", "u"), "entra.secret", "entra_secret_required"},
+		{"certificate", entraBody("postgres", pg, "certificate", "not a pem", "u"), "entra.secret", "entra_certificate"},
+		{"encrypted key", entraBody("postgres", pg, "certificate", encrypted, "u"), "entra.secret", "entra_certificate"},
+		{"username", entraBody("mysql", "mysql://srv/db", "secret", "s", ""), "entra.username", "entra_username_required"},
+		{"redis username", entraBody("redis", "rediss://c:6380/0", "secret", "s", ""), "entra.username", "entra_username_required"},
+		{"object id", entraBody("redis", "rediss://c:6380/0", "secret", "s", "comporta-app"), "entra.username", "entra_object_id"},
+		{"dsn password", entraBody("postgres", "postgres://u:pw@srv/db", "secret", "s", "u"), "dsn", "entra_dsn_password"},
+		{"sqlserver password", entraBody("sqlserver", "sqlserver://sa:pw@srv?database=db", "secret", "s", ""), "dsn", "entra_dsn_password"},
+		{"pg tls", entraBody("postgres", pg+"?sslmode=disable", "secret", "s", "u"), "dsn", "entra_tls"},
+		{"mysql tls", entraBody("mysql", "mysql://srv/db?tls=preferred", "secret", "s", "u"), "dsn", "entra_tls"},
+		{"sqlserver tls", entraBody("sqlserver", "sqlserver://srv?database=db&encrypt=disable", "secret", "s", ""), "dsn", "entra_tls"},
+		{"redis tls", entraBody("redis", "redis://c:6379/0", "secret", "s", objectGUID), "dsn", "entra_tls"},
+	}
+	for _, tc := range cases {
+		rec := e.do(t, http.MethodPost, "/api/connections", tc.body)
+		got := decodeBody[apiError](t, rec)
+		if rec.Code != http.StatusBadRequest || got.Field != tc.field || got.Code != tc.code || got.Error == "" {
+			t.Errorf("%s: %d %+v, want field %s code %s", tc.name, rec.Code, got, tc.field, tc.code)
+		}
+	}
+
+	// Valid ones: a certificate on SQL Server (username ignored) and a
+	// domain tenant on Redis.
+	rec := e.do(t, http.MethodPost, "/api/connections", entraBody("sqlserver", "sqlserver://srv.database.windows.net?database=db", "certificate", cert.PEM(), "ignored"))
+	failIf(t, rec.Code != http.StatusCreated, "sqlserver: %d %s", rec.Code, rec.Body.String())
+	v := decodeBody[connView](t, rec)
+	failIf(t, v.Auth != model.AuthEntra || v.Entra == nil || v.Entra.Username != "" || !v.Entra.HasSecret || v.Entra.Credential != "certificate",
+		"sqlserver view: %+v %+v", v, v.Entra)
+	failIf(t, strings.Contains(rec.Body.String(), "PRIVATE KEY") || strings.Contains(rec.Body.String(), `"secret"`), "the secret must never be returned: %s", rec.Body.String())
+	body := strings.Replace(entraBody("redis", "rediss://c.redis.cache.windows.net:6380/0", "secret", "s3cr3t", objectGUID), tenantGUID, "contoso.onmicrosoft.com", 1)
+	rec = e.do(t, http.MethodPost, "/api/connections", body)
+	failIf(t, rec.Code != http.StatusCreated, "redis: %d %s", rec.Code, rec.Body.String())
+}
+
+func TestEntraSecretKeptAndAudited(t *testing.T) {
+	e := newEnv(t)
+	pg := "postgres://srv.postgres.database.azure.com/db"
+	rec := e.do(t, http.MethodPost, "/api/connections", entraBody("postgres", pg, "secret", "first~secret", "comporta-app"))
+	failIf(t, rec.Code != http.StatusCreated, "create: %d %s", rec.Code, rec.Body.String())
+	created := decodeBody[connView](t, rec)
+	failIf(t, strings.Contains(rec.Body.String(), "first~secret"), "secret in the response")
+	id := "/api/connections/" + itoa(created.ID)
+	saved := func() model.Connection {
+		c, err := e.st.GetConnection(context.Background(), created.ID)
+		failIf(t, err != nil, "%v", err)
+		return c
+	}
+
+	// The card toggles PUT everything back with a blank secret: kept.
+	rec = e.do(t, http.MethodPut, id, strings.Replace(entraBody("postgres", "", "secret", "", "comporta-app"), `"name":"az_postgres"`, `"name":"az_postgres","enabled":true`, 1))
+	failIf(t, rec.Code != http.StatusOK, "blank secret: %d %s", rec.Code, rec.Body.String())
+	c := saved()
+	failIf(t, c.Entra == nil || c.Entra.Secret != "first~secret" || !c.Enabled || c.DSN != pg, "after blank secret: %+v", c)
+
+	// An old client without "auth": the sign-in is left as it was.
+	rec = e.do(t, http.MethodPut, id, `{"name":"az_postgres","type":"postgres","description":"old client"}`)
+	failIf(t, rec.Code != http.StatusOK, "no auth key: %d %s", rec.Code, rec.Body.String())
+	c = saved()
+	failIf(t, c.Auth != model.AuthEntra || c.Entra == nil || c.Entra.Secret != "first~secret" || c.Description != "old client", "no auth key: %+v", c)
+
+	// A blank secret with another credential kind is not enough.
+	rec = e.do(t, http.MethodPut, id, entraBody("postgres", "", "certificate", "", "comporta-app"))
+	failIf(t, decodeBody[apiError](t, rec).Code != "entra_secret_required", "other credential: %s", rec.Body.String())
+
+	// A new secret replaces it; the audit says so without the value.
+	rec = e.do(t, http.MethodPut, id, entraBody("postgres", "", "secret", "second~secret", "other_role"))
+	failIf(t, rec.Code != http.StatusOK, "new secret: %d %s", rec.Code, rec.Body.String())
+	failIf(t, saved().Entra.Secret != "second~secret", "secret not replaced")
+
+	// Back to a password in the DSN.
+	rec = e.do(t, http.MethodPut, id, `{"name":"az_postgres","type":"postgres","auth":"","dsn":"postgres://u:p@h/db"}`)
+	failIf(t, rec.Code != http.StatusOK, "password: %d %s", rec.Code, rec.Body.String())
+	c = saved()
+	failIf(t, c.Auth != model.AuthPassword || c.Entra != nil, "password again: %+v", c)
+	v := decodeBody[connView](t, rec)
+	failIf(t, v.Entra != nil || strings.Contains(rec.Body.String(), `"entra"`), "no entra in the view: %s", rec.Body.String())
+
+	entries := decodeBody[[]model.AuditEntry](t, e.do(t, http.MethodGet, "/api/audit?tool=admin", ""))
+	var all []string
+	for _, en := range entries {
+		all = append(all, en.Statement)
+		failIf(t, strings.Contains(en.Statement, "secret~"), "audit holds a secret: %q", en.Statement)
+	}
+	joined := strings.Join(all, "\n")
+	for _, want := range []string{"auth: entra (secret, tenant " + tenantGUID, "entra.secret: replaced", "entra.username: comporta-app → other_role",
+		"auth: entra → password", "entra.secret: removed"} {
+		failIf(t, !strings.Contains(joined, want), "audit lacks %q:\n%s", want, joined)
+	}
+}
+
+func TestEntraTestEndpoint(t *testing.T) {
+	e := newEnv(t)
+	m, err := entramock.New()
+	failIf(t, err != nil, "%v", err)
+	defer m.Close()
+	m.AllowSecret(clientGUID, "saved~secret")
+	e.reg.SetEntraOptions(db.EntraOptions{ClientOptions: azcore.ClientOptions{
+		Cloud:     cloud.Configuration{ActiveDirectoryAuthorityHost: m.AuthorityHost()},
+		Transport: m.Client(),
+	}})
+	rec := e.do(t, http.MethodPost, "/api/connections", entraBody("postgres", "postgres://127.0.0.1:1/db", "secret", "saved~secret", "app"))
+	failIf(t, rec.Code != http.StatusCreated, "create: %d %s", rec.Code, rec.Body.String())
+	created := decodeBody[connView](t, rec)
+
+	// Field errors come back with code and field.
+	res := decodeBody[map[string]any](t, e.do(t, http.MethodPost, "/api/test",
+		`{"type":"postgres","dsn":"postgres://h/db","auth":"entra","entra":{"tenant_id":"`+tenantGUID+`","client_id":"`+clientGUID+`","credential":"secret","secret":"","username":"app"}}`))
+	failIf(t, res["ok"] != false || res["code"] != "entra_secret_required" || res["field"] != "entra.secret", "no secret, no id: %v", res)
+	res = decodeBody[map[string]any](t, e.do(t, http.MethodPost, "/api/test",
+		`{"type":"redis","dsn":"redis://h:6379","auth":"entra","entra":{"tenant_id":"`+tenantGUID+`","client_id":"`+clientGUID+`","credential":"secret","secret":"x","username":"`+objectGUID+`"}}`))
+	failIf(t, res["ok"] != false || res["code"] != "entra_tls", "redis without TLS: %v", res)
+
+	// With the id and a blank secret the saved one is used: the mock issues
+	// a token, and the test fails only at dialling the database.
+	res = decodeBody[map[string]any](t, e.do(t, http.MethodPost, "/api/test",
+		`{"id":`+itoa(created.ID)+`,"type":"postgres","auth":"entra","entra":{"tenant_id":"`+tenantGUID+`","client_id":"`+clientGUID+`","credential":"secret","secret":"","username":"app"}}`))
+	failIf(t, res["ok"] != false || res["code"] != nil || strings.Contains(fmt.Sprint(res["error"]), "Entra ID") || m.Issued() != 1,
+		"saved secret: %v, issued %d", res, m.Issued())
+	// Without auth in the body, the saved sign-in is used too.
+	res = decodeBody[map[string]any](t, e.do(t, http.MethodPost, "/api/test", `{"id":`+itoa(created.ID)+`,"type":"postgres"}`))
+	failIf(t, res["ok"] != false || m.Issued() != 2, "saved sign-in: %v, issued %d", res, m.Issued())
+	// A wrong secret typed in the form: Entra's reason, on one line.
+	res = decodeBody[map[string]any](t, e.do(t, http.MethodPost, "/api/test",
+		`{"id":`+itoa(created.ID)+`,"type":"postgres","auth":"entra","entra":{"tenant_id":"`+tenantGUID+`","client_id":"`+clientGUID+`","credential":"secret","secret":"typo","username":"app"}}`))
+	msg := fmt.Sprint(res["error"])
+	failIf(t, res["ok"] != false || !strings.HasPrefix(msg, "Entra ID: could not get a token: AADSTS7000215") || strings.Contains(msg, "\n"), "wrong secret: %v", res)
 }
