@@ -175,6 +175,10 @@ function navigate(fromUser) {
     else a.removeAttribute("aria-current");
   }
   setTitle();
+  if (route === "connections") {
+    applyConnFilters(params);
+    renderConnections();
+  }
   if (route === "audit") {
     applyFiltersFromParams(params);
     void loadAudit(true);
@@ -218,10 +222,21 @@ function renderPulse() {
 }
 
 // ------------------------------------------------------------- connections
+function accessOf(c) {
+  if (c.allow_ddl) return "full";
+  if (c.allow_insert || c.allow_update || c.allow_delete) return "write";
+  return "read";
+}
+
+const RISK = {
+  full: { cls: "badge-risk-full", icon: "alert" },
+  write: { cls: "badge-risk-write", icon: "edit" },
+  read: { cls: "badge-risk-read", icon: "lock" },
+};
+
 function riskOf(c) {
-  if (c.allow_ddl) return { cls: "badge-risk-full", icon: "alert", text: t("risk.full") };
-  if (c.allow_insert || c.allow_update || c.allow_delete) return { cls: "badge-risk-write", icon: "edit", text: t("risk.write") };
-  return { cls: "badge-risk-read", icon: "lock", text: t("risk.read") };
+  const key = accessOf(c);
+  return { ...RISK[key], text: t("risk." + key) };
 }
 
 function activityHTML(c) {
@@ -278,10 +293,95 @@ function connCard(c) {
   </li>`;
 }
 
+// ----------------------------------------------------- connection filters
+// The list is filtered here, in the page: it holds every connection already,
+// and a gateway has tens of them, not thousands.
+const CONN_FILTERS = ["q", "type", "access", "state"];
+
+// fold lowers the case and drops accents, so "conexao" finds "Conexão".
+const fold = (s) => String(s ?? "").normalize("NFD").replace(/\p{M}/gu, "").toLocaleLowerCase();
+
+function connFilterValues() {
+  const f = {};
+  for (const k of CONN_FILTERS) f[k] = $(`#cf-${k}`).value.trim();
+  return f;
+}
+
+const connFiltersActive = () => Object.values(connFilterValues()).some(Boolean);
+
+// connMatches tells whether c passes the filters. Every word of the search
+// must appear in the name, description, database, masked address or type.
+function connMatches(c, f) {
+  if (f.type && c.type !== f.type) return false;
+  if (f.access && accessOf(c) !== f.access) return false;
+  if (f.state === "visible" && !c.enabled) return false;
+  if (f.state === "hidden" && c.enabled) return false;
+  if (!f.q) return true;
+  const label = state.meta.db_types[c.type]?.label || "";
+  const hay = fold([c.name, c.description, c.database, c.dsn_masked, c.type, label].join("\n"));
+  return fold(f.q).split(/\s+/).every((w) => hay.includes(w));
+}
+
+// fillConnTypes offers only the database types in use, with how many of each.
+function fillConnTypes() {
+  const sel = $("#cf-type");
+  const cur = sel.value;
+  const counts = new Map();
+  for (const c of state.conns) counts.set(c.type, (counts.get(c.type) || 0) + 1);
+  if (cur && !counts.has(cur)) counts.set(cur, 0);
+  const label = (type) => state.meta.db_types[type]?.label || type;
+  const types = [...counts.keys()].sort((a, b) => label(a).localeCompare(label(b), locale()));
+  sel.replaceChildren(new Option(t("audit.all"), ""), ...types.map((type) => new Option(`${label(type)} (${counts.get(type)})`, type)));
+  sel.value = cur;
+}
+
+function applyConnFilters(params) {
+  for (const k of CONN_FILTERS) {
+    const el = $(`#cf-${k}`);
+    const v = params.get(k) || "";
+    if (el.tagName === "SELECT" && v && ![...el.options].some((o) => o.value === v)) el.add(new Option(v, v));
+    el.value = v;
+  }
+}
+
+function syncConnHash() {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(connFilterValues())) if (v) p.set(k, v);
+  const q = p.toString();
+  history.replaceState(null, "", "#/connections" + (q ? "?" + q : ""));
+}
+
+function clearConnFilters() {
+  for (const k of CONN_FILTERS) $(`#cf-${k}`).value = "";
+  syncConnHash();
+  renderConnections();
+  $("#cf-q").focus();
+}
+
+let connSearchTimer;
+$("#conn-filters").addEventListener("input", (e) => {
+  clearTimeout(connSearchTimer);
+  const wait = e.target.id === "cf-q" ? 150 : 0;
+  connSearchTimer = setTimeout(() => { syncConnHash(); renderConnections(); }, wait);
+});
+$("#conn-filters").addEventListener("submit", (e) => e.preventDefault());
+$("#conn-filters").addEventListener("reset", (e) => { e.preventDefault(); clearConnFilters(); });
+$("#cf-clear").addEventListener("click", clearConnFilters);
+
 function renderConnections() {
   $("#conn-loading").hidden = true;
-  $("#conn-empty").hidden = state.conns.length > 0;
-  $("#conn-list").innerHTML = state.conns.map(connCard).join("");
+  const total = state.conns.length;
+  $("#conn-empty").hidden = total > 0;
+  fillConnTypes();
+  const active = connFiltersActive();
+  // One connection needs no filter; a link with filters still shows them.
+  $("#conn-filters").hidden = total < 2 && !active;
+  $("#cf-reset").hidden = !active;
+  const f = connFilterValues();
+  const shown = active ? state.conns.filter((c) => connMatches(c, f)) : state.conns;
+  $("#conn-list").innerHTML = shown.map(connCard).join("");
+  $("#conn-nomatch").hidden = !(total > 0 && shown.length === 0);
+  $("#conn-summary").textContent = active && total > 0 ? t("connf.count", { shown: fmtNumber(shown.length), n: total }) : "";
   const sel = $("#f-connection");
   const cur = sel.value;
   sel.innerHTML = `<option value="">${esc(t("audit.all"))}</option>` + state.conns.map((c) => `<option>${esc(c.name)}</option>`).join("");
@@ -316,8 +416,8 @@ function payload(c) {
 async function putField(c, field, value, control, { undo = true } = {}) {
   const body = payload(c);
   body[field] = value;
-  control.setAttribute("aria-busy", "true");
-  control.disabled = true;
+  control?.setAttribute("aria-busy", "true");
+  if (control) control.disabled = true;
   try {
     const saved = await api("PUT", `api/connections/${c.id}`, body);
     Object.assign(c, saved);
@@ -328,18 +428,23 @@ async function putField(c, field, value, control, { undo = true } = {}) {
     toast(message, undo ? { action: { label: t("common.undo"), run: () => undoField(c.id, field, !value) } } : {});
     void loadStats();
   } catch (err) {
-    control.removeAttribute("aria-busy");
-    control.disabled = false;
-    if (control.type === "checkbox") control.checked = !value;
+    if (control) {
+      control.removeAttribute("aria-busy");
+      control.disabled = false;
+      if (control.type === "checkbox") control.checked = !value;
+    }
     toast(err.localized, { error: true });
   }
 }
 
 function undoField(id, field, value) {
   const c = state.conns.find((x) => x.id === id);
+  if (!c) return;
+  // The card may be filtered out by now (the change moved it out of the
+  // filter); the undo still applies, with no control to mark busy.
   const li = $(`#conn-list .conn[data-id="${id}"]`);
-  if (!c || !li) return;
-  const control = field === "enabled" ? $('[data-act="enabled"]', li) : $(`[data-field="${field}"]`, li);
+  let control = null;
+  if (li) control = field === "enabled" ? $('[data-act="enabled"]', li) : $(`[data-field="${field}"]`, li);
   void putField(c, field, value, control, { undo: false });
 }
 
@@ -355,7 +460,7 @@ async function togglePerm(c, field, chip) {
     if (!ok) return chip.focus();
   }
   await putField(c, field, next, chip);
-  $(`#conn-list .conn[data-id="${c.id}"] [data-field="${field}"]`)?.focus();
+  ($(`#conn-list .conn[data-id="${c.id}"] [data-field="${field}"]`) || $("#cf-q")).focus();
 }
 
 async function testSaved(c, button) {
@@ -409,7 +514,10 @@ $("#conn-list").addEventListener("click", (e) => {
 $("#conn-list").addEventListener("change", (e) => {
   if (e.target.dataset.act !== "enabled") return;
   const c = state.conns.find((x) => x.id === Number(e.target.closest(".conn").dataset.id));
-  if (c) void putField(c, "enabled", e.target.checked, e.target);
+  if (!c) return;
+  void putField(c, "enabled", e.target.checked, e.target).then(() => {
+    ($(`#conn-list .conn[data-id="${c.id}"] [data-act="enabled"]`) || $("#cf-q")).focus();
+  });
 });
 
 $("#view-connections").addEventListener("click", (e) => {
@@ -796,6 +904,7 @@ document.addEventListener("keydown", (e) => {
     openForm();
   } else if (e.key === "/") {
     e.preventDefault();
+    if (state.route === "connections" && !$("#conn-filters").hidden) return $("#cf-q").focus();
     if (state.route !== "audit") location.hash = "#/audit";
     setTimeout(() => $("#f-q").focus());
   }
