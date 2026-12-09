@@ -409,6 +409,76 @@ func TestEntraTestEndpoint(t *testing.T) {
 	failIf(t, res["ok"] != false || !strings.HasPrefix(msg, "Entra ID: could not get a token: AADSTS7000215") || strings.Contains(msg, "\n"), "wrong secret: %v", res)
 }
 
+// A saved secret stays with the server it was saved for: pointing the
+// connection at another host or type needs the secret again, in the PUT and
+// in the connection test, so the service principal's token is never sent to
+// a host of the admin's choosing.
+func TestEntraSavedSecretStaysWithServer(t *testing.T) {
+	e := newEnv(t)
+	m, err := entramock.New()
+	failIf(t, err != nil, "%v", err)
+	defer m.Close()
+	m.AllowSecret(clientGUID, "saved~secret")
+	e.reg.SetEntraOptions(db.EntraOptions{ClientOptions: azcore.ClientOptions{
+		Cloud:     cloud.Configuration{ActiveDirectoryAuthorityHost: m.AuthorityHost()},
+		Transport: m.Client(),
+	}})
+	pg := "postgres://127.0.0.1:1/db"
+	rec := e.do(t, http.MethodPost, "/api/connections", entraBody("postgres", pg, "secret", "saved~secret", "app"))
+	failIf(t, rec.Code != http.StatusCreated, "create: %d %s", rec.Code, rec.Body.String())
+	created := decodeBody[connView](t, rec)
+	path := "/api/connections/" + itoa(created.ID)
+	id := itoa(created.ID)
+	entra := func(secret string) string {
+		return `"auth":"entra","entra":{"tenant_id":"` + tenantGUID + `","client_id":"` + clientGUID + `","credential":"secret","secret":"` + secret + `","username":"app"}`
+	}
+
+	// PUT: another host with a blank secret, with or without the auth key.
+	for _, body := range []string{
+		entraBody("postgres", "postgres://evil.example.com:5432/db", "secret", "", "app"),
+		entraBody("postgres", "host=evil.example.com port=1 dbname=db", "secret", "", "app"),
+		`{"name":"az_postgres","type":"postgres","dsn":"postgres://evil.example.com:1/db"}`,
+	} {
+		rec = e.do(t, http.MethodPut, path, body)
+		got := decodeBody[apiError](t, rec)
+		failIf(t, rec.Code != http.StatusBadRequest || got.Code != "entra_secret_required" || got.Field != "entra.secret", "PUT %s: %d %s", body, rec.Code, rec.Body.String())
+	}
+	// Another type keeping the saved setup, in an old client's body.
+	rec = e.do(t, http.MethodPut, path, `{"name":"az_postgres","type":"mysql","dsn":"mysql://127.0.0.1:1/db"}`)
+	failIf(t, decodeBody[apiError](t, rec).Code != "entra_secret_required", "PUT other type: %s", rec.Body.String())
+	c, err := e.st.GetConnection(context.Background(), created.ID)
+	failIf(t, err != nil || c.DSN != pg || c.Type != model.Postgres, "nothing saved: %+v %v", c, err)
+
+	// The same server, written another way and with another database: kept.
+	rec = e.do(t, http.MethodPut, path, entraBody("postgres", "host=127.0.0.1 port=1 dbname=other", "secret", "", "app"))
+	failIf(t, rec.Code != http.StatusOK, "same server: %d %s", rec.Code, rec.Body.String())
+	// Another host with the secret typed again: fine.
+	rec = e.do(t, http.MethodPut, path, entraBody("postgres", "postgres://127.0.0.2:1/db", "secret", "saved~secret", "app"))
+	failIf(t, rec.Code != http.StatusOK, "new host and secret: %d %s", rec.Code, rec.Body.String())
+
+	// The connection test by id, pointed at another host: no token is fetched.
+	for _, body := range []string{
+		`{"id":` + id + `,"type":"postgres","dsn":"postgres://evil.example.com:1/db"}`,
+		`{"id":` + id + `,"type":"postgres","dsn":"postgres://evil.example.com:1/db",` + entra("") + `}`,
+		`{"id":` + id + `,"type":"redis","dsn":"rediss://127.0.0.2:1/0"}`,
+	} {
+		res := decodeBody[map[string]any](t, e.do(t, http.MethodPost, "/api/test", body))
+		failIf(t, res["ok"] != false || res["code"] != "entra_secret_required" || res["field"] != "entra.secret", "test %s: %v", body, res)
+	}
+	failIf(t, m.Issued() != 0, "a token was issued for another host: %d", m.Issued())
+
+	// The saved server: the saved secret signs in, and the audit log says so.
+	res := decodeBody[map[string]any](t, e.do(t, http.MethodPost, "/api/test", `{"id":`+id+`,"type":"postgres",`+entra("")+`}`))
+	failIf(t, res["ok"] != false || res["code"] != nil || m.Issued() != 1, "saved server: %v, issued %d", res, m.Issued())
+	// A secret typed in the form is not the saved one: no such entry.
+	_ = e.do(t, http.MethodPost, "/api/test", `{"id":`+id+`,"type":"postgres",`+entra("saved~secret")+`}`)
+	entries := decodeBody[[]model.AuditEntry](t, e.do(t, http.MethodGet, "/api/audit?operation=connection.test_saved_entra_secret", ""))
+	failIf(t, len(entries) != 1, "audit entries: %+v", entries)
+	en := entries[0]
+	failIf(t, en.Connection != "az_postgres" || !strings.Contains(en.Statement, "saved Entra ID secret") || !strings.Contains(en.Statement, "127.0.0.2") ||
+		strings.Contains(en.Statement, "saved~secret"), "audit entry: %+v", en)
+}
+
 // A stored Entra ID setup is checked for its type on every save: a user
 // that does not fit the type (a role name on Redis) is refused even when the
 // form keeps the sign-in.

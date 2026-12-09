@@ -559,6 +559,53 @@ func TestEntraUsernamePerType(t *testing.T) {
 	}
 }
 
+func TestServerOfConnectionString(t *testing.T) {
+	cases := []struct {
+		typ  model.DBType
+		a, b string
+		same bool
+	}{
+		// PostgreSQL: URL and key=value, the default port, host case.
+		{model.Postgres, "postgres://srv.postgres.database.azure.com/db", "postgres://SRV.postgres.database.azure.com:5432/other?sslmode=verify-full", true},
+		{model.Postgres, "postgres://srv.postgres.database.azure.com/db", "host=srv.postgres.database.azure.com dbname=db port=5432", true},
+		{model.Postgres, "postgres://srv.postgres.database.azure.com/db", "postgres://evil.example.com/db", false},
+		{model.Postgres, "postgres://srv/db", "postgres://srv:5433/db", false},
+		{model.Postgres, "host=srv dbname=db", "host=srv host=evil dbname=db", false}, // pgx takes the last host
+		{model.Postgres, "postgres://srv/db", "postgres://srv,evil/db", false},        // a fallback host
+		{model.Postgres, "postgres://srv/db", "postgres://srv/db?host=evil", false},
+		// MySQL: URL and the driver's DSN form.
+		{model.MySQL, "mysql://srv.mysql.database.azure.com/db", "tcp(srv.mysql.database.azure.com:3306)/db?tls=true", true},
+		{model.MySQL, "mysql://srv.mysql.database.azure.com:3306/db", "mysql://evil.example.com:3306/db", false},
+		{model.MySQL, "tcp(srv:3306)/db", "tcp(srv:3307)/db", false},
+		// SQL Server: URL, ADO and odbc forms, default port, instance.
+		{model.SQLServer, "sqlserver://srv.database.windows.net?database=db", "server=srv.database.windows.net;database=other", true},
+		{model.SQLServer, "sqlserver://srv.database.windows.net?database=db", "server=tcp:srv.database.windows.net,1433;database=db", true},
+		{model.SQLServer, "sqlserver://srv.database.windows.net?database=db", "odbc:server=srv.database.windows.net;database=db", true},
+		{model.SQLServer, "sqlserver://srv.database.windows.net?database=db", "server=evil.example.com;database=db", false},
+		{model.SQLServer, "sqlserver://srv?database=db", "sqlserver://srv/inst?database=db", false},
+		{model.SQLServer, "sqlserver://srv?database=db", "sqlserver://srv?database=db&failoverpartner=evil", false},
+		// Redis: the URL, its default port.
+		{model.Redis, "rediss://cache.redis.cache.windows.net:6380/0", "rediss://cache.redis.cache.windows.net:6380/1", true},
+		{model.Redis, "rediss://cache:6379/0", "rediss://cache/0", true},
+		{model.Redis, "rediss://cache.redis.cache.windows.net:6380/0", "rediss://evil.example.com:6380/0", false},
+		// Unparseable is never the same.
+		{model.Redis, "rediss://cache:6380/0", "rediss://cache:notaport/0", false},
+	}
+	for _, tc := range cases {
+		if got := SameServer(tc.typ, tc.a, tc.typ, tc.b); got != tc.same {
+			sa, ea := Server(tc.typ, tc.a)
+			sb, eb := Server(tc.typ, tc.b)
+			t.Errorf("%s %q vs %q: same=%v, want %v (%q %v / %q %v)", tc.typ, tc.a, tc.b, got, tc.same, sa, ea, sb, eb)
+		}
+	}
+	if SameServer(model.Postgres, "postgres://h/db", model.MySQL, "postgres://h/db") {
+		t.Error("another type is never the same server")
+	}
+	if _, err := Server(model.SQLite, "/x.db"); err == nil {
+		t.Error("a type without Entra ID has no server to compare")
+	}
+}
+
 // The refresh loop decides "no listeners, stop" and marks itself stopped in
 // one critical section: a connection that subscribes right after that
 // decision starts a new loop and gets its refreshes.

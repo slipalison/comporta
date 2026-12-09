@@ -234,6 +234,7 @@ func NormalizeName(s string) string {
 
 // apply validates the input onto c. An empty DSN keeps the current one.
 func (s *Server) apply(in connInput, c *model.Connection) error {
+	saved := *c
 	in.Name = NormalizeName(in.Name)
 	if !nameRe.MatchString(in.Name) {
 		return &fieldError{Field: "name", Code: "name_invalid",
@@ -264,7 +265,7 @@ func (s *Server) apply(in connInput, c *model.Connection) error {
 	if in.TimeoutSec > 600 {
 		return &fieldError{Field: "timeout_sec", Code: "timeout_max", Msg: "the maximum timeout is 600 seconds"}
 	}
-	if err := applyAuth(in.Auth, in.Entra, t, c); err != nil {
+	if err := applyAuth(in.Auth, in.Entra, t, saved, c); err != nil {
 		return err
 	}
 	c.Name, c.Type, c.Description, c.Database = in.Name, t, strings.TrimSpace(in.Description), strings.TrimSpace(in.Database)
@@ -307,11 +308,18 @@ func (s *Server) validateDSN(c model.Connection) error {
 		Params: map[string]string{"type": info.Label, "detail": err.Error()}}
 }
 
-// applyAuth validates the sign-in method onto c, of type t. c holds the
-// saved connection (or is empty): a nil auth keeps its sign-in, and a blank
-// secret keeps its secret when the credential kind is the same.
-func applyAuth(auth *string, in *entraInput, t model.DBType, c *model.Connection) error {
+// applyAuth validates the sign-in method onto c, of type t. saved is the
+// connection as stored (empty for a new one) and c starts as a copy of it,
+// with the new connection string: a nil auth keeps its sign-in, and a blank
+// secret keeps its secret when the credential kind is the same. Either way
+// the saved secret stays with the server it was saved for: with another type
+// or other hosts in the connection string it must be entered again, or an
+// admin could have Comporta hand the service principal's token to any host.
+func applyAuth(auth *string, in *entraInput, t model.DBType, saved model.Connection, c *model.Connection) error {
 	if auth == nil {
+		if c.Auth == model.AuthEntra && !db.SameServer(saved.Type, saved.DSN, t, c.DSN) {
+			return errSecretAgain()
+		}
 		return nil
 	}
 	switch model.AuthMethod(strings.TrimSpace(*auth)) {
@@ -350,10 +358,13 @@ func applyAuth(auth *string, in *entraInput, t model.DBType, c *model.Connection
 			Msg: `choose how the app authenticates: "secret" or "certificate"`}
 	}
 	if e.Secret == "" {
-		old := c.Entra
-		if c.Auth != model.AuthEntra || old == nil || old.Credential != e.Credential || old.Secret == "" {
+		old := saved.Entra
+		if saved.Auth != model.AuthEntra || old == nil || old.Credential != e.Credential || old.Secret == "" {
 			return &fieldError{Field: "entra.secret", Code: "entra_secret_required",
 				Msg: "enter the client secret, or the certificate PEM with its private key"}
+		}
+		if !db.SameServer(saved.Type, saved.DSN, t, c.DSN) {
+			return errSecretAgain()
 		}
 		e.Secret = old.Secret
 	}
@@ -362,26 +373,18 @@ func applyAuth(auth *string, in *entraInput, t model.DBType, c *model.Connection
 			return &fieldError{Field: "entra.secret", Code: "entra_certificate", Msg: err.Error()}
 		}
 	}
-	switch t {
-	case model.SQLServer:
+	if t == model.SQLServer {
 		e.Username = "" // the identity comes from the token
-	case model.Redis:
-		if e.Username == "" {
-			return &fieldError{Field: "entra.username", Code: "entra_username_required",
-				Msg: "enter the Object ID of the service principal (Enterprise applications in the Entra admin center)"}
-		}
-		if !guidRe.MatchString(e.Username) {
-			return &fieldError{Field: "entra.username", Code: "entra_object_id",
-				Msg: "on Redis the user is the Object ID of the service principal: a GUID"}
-		}
-	default:
-		if e.Username == "" {
-			return &fieldError{Field: "entra.username", Code: "entra_username_required",
-				Msg: "enter the database user created for the service principal"}
-		}
 	}
+	// The user is checked for the type by validateDSN (db.validateEntra),
+	// also when the sign-in is kept.
 	c.Auth, c.Entra = model.AuthEntra, e
 	return nil
+}
+
+func errSecretAgain() error {
+	return &fieldError{Field: "entra.secret", Code: "entra_secret_required",
+		Msg: "the connection now goes to another server: enter the client secret, or the certificate PEM, again"}
 }
 
 func decodeInput(w http.ResponseWriter, r *http.Request) (connInput, error) {
@@ -572,13 +575,14 @@ func (s *Server) testConnection(w http.ResponseWriter, r *http.Request) {
 	// With an id, what the form leaves blank comes from the saved
 	// connection: the DSN, the Entra ID secret, and the sign-in itself when
 	// the body has no auth.
-	var c model.Connection
+	var saved, c model.Connection
 	if in.ID > 0 {
 		old, err := s.store.GetConnection(r.Context(), in.ID)
 		if err != nil {
 			writeErr(w, http.StatusNotFound, err)
 			return
 		}
+		saved = old
 		c = model.Connection{DSN: old.DSN, Auth: old.Auth, Entra: old.Entra}
 	}
 	c.Type, c.Database = model.DBType(in.Type), in.Database
@@ -589,7 +593,7 @@ func (s *Server) testConnection(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("unknown database type %q", in.Type))
 		return
 	}
-	err := applyAuth(in.Auth, in.Entra, c.Type, &c)
+	err := applyAuth(in.Auth, in.Entra, c.Type, saved, &c)
 	if err == nil && c.Auth == model.AuthEntra {
 		err = s.validateDSN(c)
 	}
@@ -597,10 +601,22 @@ func (s *Server) testConnection(w http.ResponseWriter, r *http.Request) {
 		testFailed(w, err)
 		return
 	}
+	// The saved secret signs in: the audit log says who used it, and where.
+	savedSecret := in.ID > 0 && c.Auth == model.AuthEntra &&
+		(in.Auth == nil || in.Entra == nil || strings.TrimSpace(in.Entra.Secret) == "")
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	start := time.Now()
-	if err := s.reg.Test(ctx, c); err != nil {
+	err = s.reg.Test(ctx, c)
+	if savedSecret {
+		result := "ok"
+		if err != nil {
+			result = "failed: " + err.Error()
+		}
+		s.adminAudit(r, "connection.test_saved_entra_secret", saved, fmt.Sprintf("tested %s with the saved Entra ID %s (tenant %s, client %s) at %s: %s",
+			c.Type, c.Entra.Credential, c.Entra.TenantID, c.Entra.ClientID, db.MaskDSN(c.DSN), result))
+	}
+	if err != nil {
 		testFailed(w, err)
 		return
 	}

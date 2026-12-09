@@ -127,6 +127,11 @@ func TestLiveEntraGateway(t *testing.T) {
 		if _, res, raw := api(http.MethodPost, "/api/test", map[string]any{"id": id, "type": typ}); res["ok"] != true {
 			t.Fatalf("test %s by id: %s", name, raw)
 		}
+		// Pointed at another host, the saved secret stays behind.
+		other := strings.Replace(dsn, "127.0.0.1", "localhost", 1)
+		if _, res, raw := api(http.MethodPost, "/api/test", map[string]any{"id": id, "type": typ, "dsn": other}); res["code"] != "entra_secret_required" {
+			t.Fatalf("test %s by id at another host: %s", name, raw)
+		}
 		return id
 	}
 
@@ -204,6 +209,11 @@ func TestLiveEntraGateway(t *testing.T) {
 	if res["ok"] != false || !strings.HasPrefix(msg, "Entra ID: could not get a token: AADSTS7000215: Invalid client secret provided.") ||
 		strings.ContainsAny(msg, "\r\n") || strings.Contains(msg, "Trace ID") || strings.Contains(msg, secret) {
 		t.Fatalf("test with a refused secret: %s", raw)
+	}
+
+	// The tests by id signed in with the saved secret: audited, without it.
+	if _, _, raw := api(http.MethodGet, "/api/audit?operation=connection.test_saved_entra_secret", nil); !strings.Contains(raw, "saved Entra ID secret") || strings.Contains(raw, secret) {
+		t.Fatalf("audit of the tests with the saved secret: %s", raw)
 	}
 
 	// Everything went to the mock, and instance discovery was off.
