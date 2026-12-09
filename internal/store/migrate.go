@@ -54,6 +54,12 @@ var migrations = []string{
 
 	// 2: the 24-hour summary and the "denied"/"error" filters read by status
 	`CREATE INDEX IF NOT EXISTS idx_audit_status_ts ON audit_log(status, ts);`,
+
+	// 3: Microsoft Entra ID sign-in. auth is '' (credentials in the DSN) or
+	// 'entra'; entra_enc is the sealed JSON of the service principal, secret
+	// included, or '' when the connection does not use it.
+	`ALTER TABLE connections ADD COLUMN auth TEXT NOT NULL DEFAULT '';
+	ALTER TABLE connections ADD COLUMN entra_enc TEXT NOT NULL DEFAULT '';`,
 }
 
 // SchemaVersion is the version this build writes.
