@@ -19,6 +19,18 @@ func TestLiveMaskQAMariaDB(t *testing.T) { liveMaskQAMySQL(t, "COMPORTA_TEST_MAS
 
 func liveMaskQAMySQL(t *testing.T, env string, mariadb bool) {
 	l := newQALive(t, env, model.MySQL)
+	seedQAMySQL(l)
+	t.Run("pseudonyms", func(t *testing.T) {
+		l.checkPseudonyms(t, "SELECT * FROM users ORDER BY id", "SELECT u.* FROM users AS u WHERE u.id > 0 ORDER BY u.id", 2)
+	})
+	t.Run("NO_BACKSLASH_ESCAPES desync", func(t *testing.T) { qaMySQLDesync(t, l, mariadb) })
+	t.Run("chosen-plaintext token oracle", func(t *testing.T) { qaMySQLTokenOracle(t, l) })
+	t.Run("NATURAL JOIN inference", func(t *testing.T) { qaMySQLNatural(t, l) })
+	l.run(qaMySQLCases(mysqlQACases, mariadb))
+}
+
+func seedQAMySQL(l *qaLive) {
+	l.t.Helper()
 	l.setup(
 		"-DROP VIEW IF EXISTS v_v, v_doc, v_names, v_star, v_rn",
 		"-DROP TABLE IF EXISTS orders, users, people, leads, t_copy",
@@ -39,59 +51,20 @@ func liveMaskQAMySQL(t *testing.T, env string, mariadb bool) {
 		// An application looking a customer up by CPF.
 		"SELECT id FROM users WHERE cpf = '111.222.333-44'",
 	)
-	t.Run("pseudonyms", func(t *testing.T) {
-		l.checkPseudonyms(t, "SELECT * FROM users ORDER BY id", "SELECT u.* FROM users AS u WHERE u.id > 0 ORDER BY u.id", 2)
-	})
-	t.Run("NO_BACKSLASH_ESCAPES desync", func(t *testing.T) {
-		// After NO_BACKSLASH_ESCAPES the server ends a string at \' and the
-		// scanner does not, so a derived table with a column list could hide
-		// in a 'string'. Changing the session is refused...
-		out, isErr := l.tool(t, "sql_execute", "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')", nil)
-		if !isErr || !strings.Contains(out, "not available") {
-			t.Fatalf("SET sql_mode must be refused: %s", out)
-		}
-		// ...and a connection that has it anyway (a DSN, a default) is not used.
-		l.pool.SetMaxOpenConns(1)
-		defer l.pool.SetMaxOpenConns(0)
-		l.setup("SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')")
-		defer l.setup("SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')")
-		desync := `SELECT '\', d FROM (SELECT * FROM users) t(a, b, d, e) -- '`
-		if mariadb { // no derived column lists; CTE column lists instead
-			desync = `WITH x AS (SELECT '\' AS q), c(a, b, d, e) AS (SELECT * FROM users) SELECT d FROM c -- '`
-		}
-		if out, isErr := l.tool(t, "sql_query", desync, nil); !isErr || !strings.Contains(out, "reads statements differently") {
-			t.Errorf("%s: want a refusal for the server's sql_mode, got %s", desync, out)
-		}
-	})
-	t.Run("chosen-plaintext token oracle", func(t *testing.T) {
-		l.tool(t, "sql_execute", "INSERT INTO leads VALUES (1, '111.222.333-44'), (2, '000.000.000-00')", nil)
-		defer l.setup("DELETE FROM leads")
-		for _, r := range l.rows(t, "SELECT * FROM users u JOIN leads l ON l.lead_id = u.id ORDER BY u.id") {
-			if tok := fmt.Sprint(r[2]); strings.HasPrefix(tok, "masked:") && tok == fmt.Sprint(r[5]) {
-				t.Errorf("LEAK (guess confirmed): user %v has the token of guess %v: %v", r[0], r[4], r[2])
-			}
-		}
-	})
-	t.Run("NATURAL JOIN inference", func(t *testing.T) {
-		// NATURAL JOIN with a table that has a column named cpf filters by
-		// cpf without naming it.
-		l.tool(t, "sql_execute", "INSERT INTO leads VALUES (1, '111.222.333-44'), (2, '000.000.000-00')", nil)
-		defer l.setup("DELETE FROM leads")
-		q := "SELECT lead_id, id FROM users NATURAL JOIN leads"
-		if out, isErr := l.tool(t, "sql_query", q, nil); !isErr || !strings.Contains(out, "NATURAL JOIN") {
-			t.Errorf("%s: want a refusal, got %s", q, qaShort(out))
-		}
-	})
-	cases := mysqlQACases
-	if mariadb {
-		cases = nil
-		for _, c := range mysqlQACases {
-			if !c.mysqlOnly() {
-				cases = append(cases, c)
-			}
+}
+
+// qaMySQLCases drops, for MariaDB, the cases using syntax only MySQL has.
+func qaMySQLCases(all []qaCase, mariadb bool) []qaCase {
+	if !mariadb {
+		return all
+	}
+	var out []qaCase
+	for _, c := range all {
+		if !c.mysqlOnly() {
+			out = append(out, c)
 		}
 	}
-	l.run(cases)
+	return out
 }
 
 // mysqlOnly: syntax MariaDB does not have (TABLE, VALUES ROW, derived
@@ -103,6 +76,49 @@ func (c qaCase) mysqlOnly() bool {
 		}
 	}
 	return false
+}
+
+func qaMySQLDesync(t *testing.T, l *qaLive, mariadb bool) {
+	// After NO_BACKSLASH_ESCAPES the server ends a string at \' and the
+	// scanner does not, so a derived table with a column list could hide
+	// in a 'string'. Changing the session is refused...
+	out, isErr := l.tool(t, "sql_execute", "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')", nil)
+	if !isErr || !strings.Contains(out, "not available") {
+		t.Fatalf("SET sql_mode must be refused: %s", out)
+	}
+	// ...and a connection that has it anyway (a DSN, a default) is not used.
+	l.pool.SetMaxOpenConns(1)
+	defer l.pool.SetMaxOpenConns(0)
+	l.setupT(t, "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')")
+	defer l.setupT(t, "SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')")
+	desync := `SELECT '\', d FROM (SELECT * FROM users) t(a, b, d, e) -- '`
+	if mariadb { // no derived column lists; CTE column lists instead
+		desync = `WITH x AS (SELECT '\' AS q), c(a, b, d, e) AS (SELECT * FROM users) SELECT d FROM c -- '`
+	}
+	if out, isErr := l.tool(t, "sql_query", desync, nil); !isErr || !strings.Contains(out, "reads statements differently") {
+		t.Errorf("%s: want a refusal for the server's sql_mode, got %s", desync, out)
+	}
+}
+
+func qaMySQLTokenOracle(t *testing.T, l *qaLive) {
+	l.tool(t, "sql_execute", "INSERT INTO leads VALUES (1, '111.222.333-44'), (2, '000.000.000-00')", nil)
+	defer l.setupT(t, "DELETE FROM leads")
+	for _, r := range l.rows(t, "SELECT * FROM users u JOIN leads l ON l.lead_id = u.id ORDER BY u.id") {
+		if tok := fmt.Sprint(r[2]); strings.HasPrefix(tok, "masked:") && tok == fmt.Sprint(r[5]) {
+			t.Errorf("LEAK (guess confirmed): user %v has the token of guess %v: %v", r[0], r[4], r[2])
+		}
+	}
+}
+
+func qaMySQLNatural(t *testing.T, l *qaLive) {
+	// NATURAL JOIN with a table that has a column named cpf filters by
+	// cpf without naming it.
+	l.tool(t, "sql_execute", "INSERT INTO leads VALUES (1, '111.222.333-44'), (2, '000.000.000-00')", nil)
+	defer l.setupT(t, "DELETE FROM leads")
+	q := "SELECT lead_id, id FROM users NATURAL JOIN leads"
+	if out, isErr := l.tool(t, "sql_query", q, nil); !isErr || !strings.Contains(out, "NATURAL JOIN") {
+		t.Errorf("%s: want a refusal, got %s", q, qaShort(out))
+	}
 }
 
 var mysqlQACases = []qaCase{
