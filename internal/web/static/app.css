@@ -508,7 +508,12 @@ textarea.pem { font-size: 0.8125rem; min-height: 120px; white-space: pre; overfl
 /* Protected columns: the chips wrap, then the buttons; a short section. */
 .mask-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); }
 .mask-chips { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: var(--s2); }
-.chip.mask-chip { cursor: default; gap: 2px; min-height: 30px; padding-right: 2px; color: var(--text); font: 500 0.8125rem var(--mono); }
+.chip.mask-chip { cursor: default; gap: 2px; min-height: 30px; max-width: 100%; padding-right: 2px; color: var(--text); font: 500 0.8125rem var(--mono); }
+/* One line per chip: a long schema.table prefix gives way, the column
+   name stays whole (the full name is in the title and the remove label). */
+.mask-name { display: flex; min-width: 0; white-space: nowrap; }
+.mask-obj { color: var(--muted); overflow: hidden; text-overflow: ellipsis; max-width: 22ch; }
+.mask-obj + span { flex: none; }
 .chip.mask-chip:hover { background: var(--surface); }
 .mask-chip .icon { display: inline; }
 .mask-x {
@@ -516,6 +521,11 @@ textarea.pem { font-size: 0.8125rem; min-height: 120px; white-space: pre; overfl
   border: 0; border-radius: 50%; background: transparent; color: var(--muted); cursor: pointer;
 }
 .mask-x:hover { background: var(--danger-soft); color: var(--danger); }
+.mask-x:focus-visible { outline-offset: 0; border-radius: 50%; }
+@media (pointer: coarse) {
+  .chip.mask-chip { min-height: 44px; }
+  .mask-x { width: 40px; height: 40px; }
+}
 .btn[aria-invalid="true"] { border: 2px solid var(--danger); }
 
 /* Column picker: a fixed height, so it does not jump while searching; the

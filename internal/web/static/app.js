@@ -798,7 +798,7 @@ function setMasks(list) {
 
 function maskChip(m, i) {
   const name = maskLabel(m);
-  return `<li class="chip mask-chip"><span><span class="muted">${esc(m.object)}.</span>${esc(m.field)}</span><button type="button" class="mask-x" data-i="${i}" aria-label="${esc(t("mask.remove", { col: name }))}" title="${esc(t("mask.remove", { col: name }))}">${icon("close")}</button></li>`;
+  return `<li class="chip mask-chip" title="${esc(name)}"><span class="mask-name"><span class="mask-obj">${esc(m.object)}.</span><span>${esc(m.field)}</span></span><button type="button" class="mask-x" data-i="${i}" aria-label="${esc(t("mask.remove", { col: name }))}" title="${esc(t("mask.remove", { col: name }))}">${icon("close")}</button></li>`;
 }
 
 function renderMasks() {
