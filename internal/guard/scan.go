@@ -283,22 +283,24 @@ func starModifier(next string) string {
 	return ""
 }
 
-// isTableStatement reports a TABLE keyword that starts a TABLE statement:
-// at the start, after "(", or after a set operator.
+// Keywords before TABLE that make it part of DDL or a command, not a TABLE
+// statement.
+var tableAfter = map[string]bool{
+	"CREATE": true, "TEMPORARY": true, "TEMP": true, "UNLOGGED": true, "GLOBAL": true, "LOCAL": true,
+	"FOREIGN": true, "EXTERNAL": true, "REPLACE": true, "ALTER": true, "DROP": true, "TRUNCATE": true,
+	"LOCK": true, "INTO": true, "RENAME": true, "ANALYZE": true, "OPTIMIZE": true, "CHECK": true,
+	"REPAIR": true, "FLUSH": true, "SHOW": true, "ON": true, "ATTACH": true, "DETACH": true,
+	"EXISTS": true, "CHECKSUM": true, "DESCRIBE": true, "DESC": true, "UNDROP": true,
+}
+
+// isTableStatement reports a TABLE keyword that reads a whole table
+// (TABLE users, also after UNION, inside a subquery or after INSERT INTO t).
+// Any TABLE that is not plainly DDL counts: a false match only refuses more.
 func (s *Scan) isTableStatement(i int) bool {
-	if s.toks[i].text != "TABLE" || s.kind(i+1) == tkLParen {
+	if s.toks[i].text != "TABLE" || s.kind(i+1) == tkLParen || s.kind(i-1) == tkDot {
 		return false
 	}
-	switch s.kind(i - 1) {
-	case -1, tkLParen:
-		return true
-	case tkWord:
-		switch s.toks[i-1].text {
-		case "UNION", "INTERSECT", "EXCEPT", "MINUS", "ALL", "DISTINCT", "AS":
-			return true
-		}
-	}
-	return false
+	return s.kind(i-1) != tkWord || !tableAfter[s.toks[i-1].text]
 }
 
 // Compound returns the set operators the statement uses (UNION, INTERSECT,
