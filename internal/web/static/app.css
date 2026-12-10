@@ -530,12 +530,13 @@ textarea.pem { font-size: 0.8125rem; min-height: 120px; white-space: pre; overfl
 
 /* Column picker: a fixed height, so it does not jump while searching; the
    list scrolls in the body and the footer stays. */
-.dialog-picker { height: min(760px, calc(100vh - 32px)); }
+.dialog-picker.has-list { height: min(760px, calc(100vh - 32px)); }
 .dialog-picker form { height: 100%; }
 .dialog-picker .dialog-body { flex: 1; }
 .pick-body { gap: var(--s4); }
 .pick-status { display: flex; align-items: center; gap: var(--s2); min-height: 1.5em; }
-.pick-status.is-error { color: var(--danger); font-weight: 600; }
+.pick-status.is-error { flex-direction: column; align-items: flex-start; gap: 2px; color: var(--danger); font-weight: 600; }
+.pick-detail { color: var(--muted); font-weight: 400; overflow-wrap: anywhere; }
 .pick-results { display: grid; gap: var(--s4); }
 .pick-results:empty { display: none; }
 .pick-results[aria-busy="true"] { opacity: .6; }
@@ -546,8 +547,10 @@ fieldset.pick-group { position: relative; gap: 0; border-top: 0; padding-top: 0;
 .pick-row { display: flex; align-items: center; gap: var(--s3); min-height: var(--target); padding: var(--s1) var(--s2); border-radius: var(--r1); cursor: pointer; }
 .pick-row:hover { background: var(--surface-2); }
 .pick-row input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: var(--accent); cursor: pointer; }
-.pick-name { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: 0.875rem; }
-.pick-name b { font-weight: 650; }
+.pick-name { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: var(--s2); font-family: var(--mono); font-size: 0.875rem; }
+.pick-name b { font-weight: 650; overflow-wrap: anywhere; }
+/* The object gives way first: one line per row, full name in the title. */
+.pick-name .muted { flex: 1 1 0; min-width: 6ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pick-type { color: var(--muted); font-family: var(--mono); white-space: nowrap; }
 
 .dialog-confirm { width: min(460px, calc(100vw - 32px)); }
@@ -603,6 +606,9 @@ fieldset.pick-group { position: relative; gap: 0; border-top: 0; padding-top: 0;
   .dialog-body { flex: 1; }
   .dialog-confirm { height: auto; border-radius: var(--r3); margin: auto; width: calc(100vw - 32px); }
   .dialog-confirm form { height: auto; }
+  /* A note or an error alone: a short sheet, not a blank screen. */
+  .dialog-picker:not(.has-list) { height: auto; border-radius: var(--r3); margin: auto; width: calc(100vw - 32px); }
+  .dialog-picker:not(.has-list) form { height: auto; }
   .dialog-foot { padding-bottom: calc(var(--s4) + env(safe-area-inset-bottom)); }
   .dialog-foot .btn { flex: 1; }
 

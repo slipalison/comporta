@@ -1161,13 +1161,14 @@ const pickQ = $("#pick-q");
 const pickStatus = $("#pick-status");
 const pickResults = $("#pick-results");
 const pickManual = $("#pick-manual");
+const pickManualField = $("#pick-manual-field");
 const PICK_WAIT_MS = 250;
 const MASK_PART_MAX = 200; // the server's limit for object and field
 
 // pick is the picker's state while it is open: the chosen columns by key (in
 // the order chosen), the last answer, a problem to show instead, and the rows
 // drawn, which the checkboxes point at by index.
-const pick = { sel: new Map(), res: null, problem: "", note: false, rows: [], seq: 0, timer: 0 };
+const pick = { sel: new Map(), res: null, problem: null, rows: [], seq: 0, timer: 0, first: true };
 
 function openPicker() {
   resetPicker();
@@ -1183,36 +1184,68 @@ function openPicker() {
 function resetPicker() {
   clearTimeout(pick.timer);
   pick.seq++;
-  Object.assign(pick, { sel: new Map(), res: null, problem: "", note: false, rows: [] });
+  Object.assign(pick, { sel: new Map(), res: null, problem: null, rows: [], first: true });
   pickQ.value = "";
   pickManual.value = "";
   setManualError("");
   pickResults.replaceChildren();
+  pickResults.after(pickManualField);
   pickResults.removeAttribute("aria-busy");
   setPickStatus("");
+  setSearchShown(true);
+  pickDlg.classList.remove("has-list");
 }
 
-function setPickStatus(text, error = false) {
+// setPickStatus shows a count or a note, or an error: an alert, with the
+// database's own message on a second, smaller line.
+function setPickStatus(text, { error = false, detail = "" } = {}) {
   pickStatus.classList.toggle("is-error", error);
-  if (error) showMessage(pickStatus, "error", text);
-  else pickStatus.textContent = text;
+  if (error) pickStatus.setAttribute("role", "alert");
+  else pickStatus.removeAttribute("role");
+  if (!error) {
+    pickStatus.textContent = text;
+    return;
+  }
+  const line = document.createElement("span");
+  showMessage(line, "error", text);
+  pickStatus.replaceChildren(line);
+  if (!detail) return;
+  const small = document.createElement("small");
+  small.className = "pick-detail";
+  small.textContent = detail;
+  pickStatus.append(small);
 }
 
+// The primary button says what it does: apply the choice, or just close
+// when there is nothing to apply.
 function updatePickUse() {
-  $("#pick-use").textContent = t("pick.use", { n: pick.sel.size });
+  const n = pick.sel.size;
+  const same = n === state.masks.length && state.masks.every((m) => pick.sel.has(maskKey(m)));
+  $("#pick-use").textContent = n === 0 && same ? t("common.close") : t("pick.apply", { n });
 }
 
-// columnsProblem is what to say instead of the list, or "".
+// Without a connection string there is nothing to search: adding by name
+// is the way, so the search box steps aside.
+function setSearchShown(shown) {
+  pickQ.closest(".input-icon").hidden = !shown;
+  $('label[for="pick-q"]').hidden = !shown;
+}
+
+// columnsProblem is what to say instead of the list, or null.
 function columnsProblem(res) {
-  if (!res.ok) return t("pick.failed", { msg: testError(res).localized });
-  return res.supported === false ? t("pick.unsupported") : "";
+  if (!res.ok) return { text: t("pick.failed"), detail: testError(res).localized, error: true };
+  return res.supported === false ? { text: t("pick.unsupported") } : null;
 }
 
 async function searchColumns() {
   clearTimeout(pick.timer);
   const seq = ++pick.seq;
   // Nothing to connect to yet: a note, not an error.
-  if (!state.editing && !$("#c-dsn").value.trim()) return showColumns(null, t("pick.needDsn"), true);
+  if (!state.editing && !$("#c-dsn").value.trim()) {
+    setSearchShown(false);
+    showColumns(null, { text: t("pick.needDsn") });
+    return pickManual.focus();
+  }
   pickResults.setAttribute("aria-busy", "true");
   if (!pick.res && !pick.problem) pickStatus.innerHTML = `<span class="spinner" aria-hidden="true"></span>${esc(t("pick.searching"))}`;
   let res = null;
@@ -1221,18 +1254,20 @@ async function searchColumns() {
     res = await api("POST", "api/columns", { ...testBody(), q: pickQ.value.trim() });
     problem = columnsProblem(res);
   } catch (err) {
-    problem = t("pick.failed", { msg: err.localized });
+    problem = { text: t("pick.failed"), detail: err.localized, error: true };
   }
   // A newer search, or closing the picker, makes this answer stale.
   if (seq !== pick.seq) return;
   pickResults.removeAttribute("aria-busy");
   showColumns(problem ? null : res, problem);
+  // The database did not answer the first search: adding by name is next.
+  if (problem?.error && pick.first) pickManual.focus();
+  pick.first = false;
 }
 
-function showColumns(res, problem, note = false) {
+function showColumns(res, problem) {
   pick.res = res;
   pick.problem = problem;
-  pick.note = note;
   renderPick();
 }
 
@@ -1246,7 +1281,7 @@ function pickStatusText() {
 function pickRow(c) {
   const i = pick.rows.push(c) - 1;
   const type = c.type ? `<small class="pick-type">${esc(c.type)}</small>` : "";
-  return `<li><label class="pick-row"><input type="checkbox" data-i="${i}"${pick.sel.has(maskKey(c)) ? " checked" : ""}>
+  return `<li><label class="pick-row" title="${esc(maskLabel(c))}"><input type="checkbox" data-i="${i}"${pick.sel.has(maskKey(c)) ? " checked" : ""}>
     <span class="pick-name"><b>${esc(c.field)}</b> <span class="muted">${esc(c.object)}</span></span>${type}</label></li>`;
 }
 
@@ -1265,12 +1300,19 @@ function renderPick() {
   const chosen = [...pick.sel.values()].filter((m) => !listed.has(maskKey(m)) && fold(maskLabel(m)).includes(q)).sort(byMaskLabel);
   const suggested = cols.filter((c) => c.suggested);
   const others = cols.filter((c) => !c.suggested);
-  const all = `<button type="button" class="btn btn-ghost btn-sm pick-all" data-pick-all>${esc(t("pick.selectSuggested"))}</button>`;
+  const all = `<button type="button" class="btn btn-ghost btn-sm pick-all" data-pick-all aria-label="${esc(t("pick.selectSuggestedAria", { n: suggested.length }))}">${esc(t("pick.selectSuggested"))}</button>`;
   pick.rows = [];
   pickResults.innerHTML = pickGroup(t("pick.chosen"), chosen)
     + pickGroup(t("pick.suggested"), suggested, all)
     + pickGroup(suggested.length ? t("pick.other") : t("pick.columns"), others);
-  if (pick.problem) setPickStatus(pick.problem, !pick.note);
+  // A full height only once there is a list, so it does not jump while
+  // searching; a note or an error alone keeps the picker short.
+  pickDlg.classList.toggle("has-list", !!pick.res || pick.rows.length > 0);
+  // With no list from the database, adding by name comes first, right under
+  // the message, in the reading and tab order too.
+  if (pick.problem) pickResults.before(pickManualField);
+  else pickResults.after(pickManualField);
+  if (pick.problem) setPickStatus(pick.problem.text, pick.problem);
   else setPickStatus(pickStatusText());
 }
 
