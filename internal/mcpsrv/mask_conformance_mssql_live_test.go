@@ -20,7 +20,7 @@ func TestLiveMaskConformanceSQLServer(t *testing.T) {
 	t.Run("stable codes", func(t *testing.T) {
 		l.checkPseudonyms(t, "SELECT id, cpf FROM users ORDER BY id", "SELECT id, cpf FROM users WHERE id > 0 ORDER BY id", 1)
 	})
-	l.runConf(confWithGaps(mssqlConfCases(), mssqlConfGaps))
+	l.runConf(mssqlConfCases())
 	t.Run("accent-insensitive database", func(t *testing.T) { confMSSQLAccentDB(t, l) })
 	t.Run("MERGE without masks", func(t *testing.T) {
 		plain := newQALiveDSN(t, os.Getenv("COMPORTA_TEST_MASK_SQLSERVER"), model.SQLServer, nil)
@@ -48,14 +48,21 @@ func seedConfMSSQL(l *qaLive) {
 var confMSSQLMerge = confCase{name: "MERGE without masked data", tool: "sql_execute", want: confWorks,
 	sql: "MERGE orders AS t USING (SELECT 1 AS id) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET total = total;"}
 
-// mssqlConfGaps: cases where the implementation differs from the documentation.
-var mssqlConfGaps = map[string]string{
-	"expression COALESCE(NULL, cpf)": "sp_describe_first_result_set reports cpf as the source of COALESCE(NULL, cpf), " +
-		"so it comes back as the code of the stored value instead of \"masked\"",
-	"expression TRY_CAST(cpf AS nvarchar(20))": "sp_describe_first_result_set reports cpf as the source of a TRY_CAST to the column's own type, " +
-		"so it comes back as the code of the stored value instead of \"masked\"",
-	"database scoped configuration": "ALTER DATABASE SCOPED CONFIGURATION is not a session statement for the gateway: it reaches the server, " +
-		"which only rejects it inside the gateway's transaction (error 226)",
+// mssqlSameValue: expressions that leave the value unchanged, which
+// sp_describe_first_result_set reports as the column itself; they come back
+// with the column's code (the value is the stored value).
+var mssqlSameValue = map[string]bool{
+	"expression COALESCE(NULL, cpf)":           true,
+	"expression TRY_CAST(cpf AS nvarchar(20))": true,
+}
+
+// mssqlChangedValue: expressions that change the value; the server reports
+// no origin for them, so they come back as the constant.
+var mssqlChangedValue = []string{
+	"TRY_CAST(cpf AS nvarchar(5))", "CONVERT(nvarchar(5), cpf)", "TRY_CONVERT(nvarchar(5), cpf)",
+	"CAST(cpf AS varchar(20))", "CAST(cpf AS nchar(20))", "LEFT(cpf, 3)", "RIGHT(cpf, 3)", "RTRIM(cpf)", "LTRIM(cpf)", "TRIM(cpf)",
+	"REPLACE(cpf, N'.', N'')", "STUFF(cpf, 1, 1, N'x')", "FORMAT(id, N'0') + cpf", "cpf COLLATE Latin1_General_BIN",
+	"CAST(cpf AS varbinary(40))", "CONVERT(varbinary(40), cpf)", "TRANSLATE(cpf, N'1', N'2')", "CONCAT_WS(N'-', cpf, name)",
 }
 
 func mssqlConfCases() []confCase {
@@ -72,6 +79,12 @@ func mssqlConfCases() []confCase {
 		"ISNULL(cpf, N'X')", "CHOOSE(1, cpf, N'X')", "NULLIF(cpf, N'X')", "CAST(cpf AS nvarchar(5))",
 		"TRY_CAST(cpf AS nvarchar(20))", "SUBSTRING(cpf, 1, 1)", "UPPER(cpf)", "CONCAT(cpf, N'')",
 	})...)
+	for i := range cases {
+		if mssqlSameValue[cases[i].name] {
+			cases[i].want = confCode
+		}
+	}
+	cases = append(cases, confExprCases("changed ", "users", mssqlChangedValue)...)
 	return append(cases, []confCase{
 		// 4. Views.
 		{name: "view expression", sql: "SELECT up FROM v_expr", want: confConstant, cols: []string{"up"}},

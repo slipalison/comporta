@@ -277,13 +277,3 @@ func confExprCases(prefix, table string, exprs []string) []confCase {
 	}
 	return out
 }
-
-// confWithGaps marks the named cases as known gaps.
-func confWithGaps(cases []confCase, gaps map[string]string) []confCase {
-	for i := range cases {
-		if g, ok := gaps[cases[i].name]; ok {
-			cases[i].gap = g
-		}
-	}
-	return cases
-}
