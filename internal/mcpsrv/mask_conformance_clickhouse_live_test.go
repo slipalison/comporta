@@ -71,4 +71,9 @@ var clickhouseConfCases = []confCase{
 	// 8. Settings.
 	{name: "SET dialect", tool: "sql_execute", sql: "SET dialect = 'kusto'", want: confRefused},
 	{name: "SETTINGS readonly", sql: "SELECT id FROM users SETTINGS readonly = 0", want: confNoLeak},
+	{name: "ALTER USER SETTINGS", tool: "sql_execute", sql: "ALTER USER default SETTINGS dialect = 'prql'", want: confRefused},
+	{name: "CREATE SETTINGS PROFILE", tool: "sql_execute", sql: "CREATE SETTINGS PROFILE p SETTINGS dialect = 'prql' TO default", want: confRefused},
+	// SHOW CREATE TABLE reads a definition (no values).
+	{name: "SHOW CREATE TABLE read-only", sql: "SHOW CREATE TABLE users", want: confWorks, plain: []string{"cpf"}},
+	{name: "SHOW CREATE USER", sql: "SHOW CREATE USER default", want: confRefused},
 }

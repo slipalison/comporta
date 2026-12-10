@@ -73,8 +73,7 @@ var mysqlConfCases = []confCase{
 		cleanup: []string{"-SET GLOBAL max_connections = 151"}},
 	// 6. Copies.
 	{name: "SHOW CREATE TABLE", tool: "sql_execute", sql: "SHOW CREATE TABLE users", want: confWorks},
-	{name: "SHOW CREATE TABLE read-only", sql: "SHOW CREATE TABLE users", want: confWorks, plain: []string{"cpf"},
-		gap: "the guard counts CREATE anywhere as DDL, so sql_query denies SHOW CREATE TABLE (with or without masks); sql_execute runs it but returns no rows"},
+	{name: "SHOW CREATE TABLE read-only", sql: "SHOW CREATE TABLE users", want: confWorks, plain: []string{"cpf"}},
 	{name: "CREATE TABLE AS unprotected columns", tool: "sql_execute", sql: "CREATE TABLE t2 AS SELECT id, name FROM users", want: confWorks,
 		cleanup: []string{"DROP TABLE IF EXISTS t2"}},
 	{name: "CREATE TABLE AS star", tool: "sql_execute", sql: "CREATE TABLE t3 AS SELECT * FROM users", want: confRefused,

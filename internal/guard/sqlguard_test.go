@@ -51,6 +51,22 @@ func TestAnalyzeSQL(t *testing.T) {
 		{pg, "SELECT t.update, t.delete FROM t", read},
 		{pg, "VACUUM t", ddl},
 		{pg, "SHOW search_path", read},
+		// SHOW CREATE TABLE/VIEW read a definition; other SHOW CREATE forms
+		// stay DDL (SHOW CREATE USER can show authentication hashes).
+		{my, "SHOW CREATE TABLE users", read},
+		{my, "show create view v_users", read},
+		{ch, "SHOW CREATE TABLE users", read},
+		{ch, "SHOW CREATE TEMPORARY TABLE t", read},
+		{ch, "SHOW CREATE VIEW v", read},
+		{my, "SHOW CREATE USER root", ddl},
+		{my, "SHOW CREATE PROCEDURE p", ddl},
+		{my, "SHOW CREATE FUNCTION f", ddl},
+		{my, "SHOW CREATE TRIGGER t", ddl},
+		{my, "SHOW CREATE EVENT e", ddl},
+		{my, "SHOW CREATE DATABASE d", ddl},
+		{ch, "SHOW CREATE USER u", ddl},
+		{ch, "SHOW CREATE DATABASE d", ddl},
+		{pg, "SHOW CREATE TABLE users", ddl},
 		{pg, "TABLE users", read},
 		{pg, "(SELECT 1)", read},
 

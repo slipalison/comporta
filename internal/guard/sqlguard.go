@@ -185,11 +185,35 @@ func keywordOps(dbType model.DBType, toks []token) (map[model.Op]bool, map[strin
 		for _, op := range keywordWrites(t.text, nextParen) {
 			ops[op] = true
 		}
+		if showCreateRead(dbType, toks, i) {
+			continue
+		}
 		if slices.Contains(adminAnywhere, t.text) || (dbType == model.SQLServer && slices.Contains(mssqlAdminAnywhere, t.text)) {
 			ops[model.OpDDL] = true
 		}
 	}
 	return ops, seen
+}
+
+// showCreateRead: the CREATE at i is that of SHOW CREATE [TEMPORARY] TABLE
+// or SHOW CREATE VIEW (MySQL, MariaDB, ClickHouse), a read of the object's
+// definition. Other SHOW CREATE forms stay DDL: SHOW CREATE USER can show
+// authentication hashes.
+func showCreateRead(dbType model.DBType, toks []token, i int) bool {
+	if (dbType != model.MySQL && dbType != model.ClickHouse) || i != 1 || toks[0].kind != tkWord || toks[0].text != "SHOW" || toks[i].text != "CREATE" {
+		return false
+	}
+	next := func(k int) string {
+		if k < len(toks) && toks[k].kind == tkWord {
+			return toks[k].text
+		}
+		return ""
+	}
+	obj := next(2)
+	if obj == "TEMPORARY" && dbType == model.ClickHouse {
+		obj = next(3)
+	}
+	return obj == "TABLE" || obj == "VIEW"
 }
 
 // keywordWrites is what a single write keyword requires.
