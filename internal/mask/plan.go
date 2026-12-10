@@ -29,19 +29,30 @@ type relation struct{ schema, name string }
 
 // plan indexes a statement's plan by the aliases its expressions use.
 type plan struct {
-	c    *Catalog
-	root *planNode
+	c      *Catalog
+	fields map[string]bool
+	root   *planNode
 	// rels: alias of a scanned table → the table.
 	rels map[string]relation
 	// derived: alias of a subquery, CTE, function or VALUES scan → the
 	// nodes whose expressions define its columns.
 	derived map[string][]*planNode
-	visited map[*planNode]bool
+	// subplans: "subplan 1", "initplan 2" and, before PostgreSQL 16, "$0"
+	// for the parameters an InitPlan returns → the subplan's node.
+	subplans map[string]*planNode
+	visited  map[*planNode]bool
 }
+
+// subplanRef finds the subplans an expression uses: (SubPlan 1),
+// (InitPlan 1).col1, or $0 on PostgreSQL 15 and older.
+var subplanRef = regexp.MustCompile(`(?i)\b(subplan|initplan) (\d+)|\$(\d+)`)
+
+// initplanParams reads the "(returns $0,$1)" of an InitPlan's name.
+var initplanParams = regexp.MustCompile(`\$\d+`)
 
 var errNoPlan = errors.New("empty plan")
 
-func (c *Catalog) parsePlan(planJSON []byte) (*plan, error) {
+func (c *Catalog) parsePlan(planJSON []byte, st *Statement) (*plan, error) {
 	var doc []struct {
 		Plan *planNode `json:"Plan"`
 	}
@@ -51,13 +62,15 @@ func (c *Catalog) parsePlan(planJSON []byte) (*plan, error) {
 	if len(doc) == 0 || doc[0].Plan == nil {
 		return nil, errNoPlan
 	}
-	p := &plan{c: c, root: doc[0].Plan, rels: map[string]relation{}, derived: map[string][]*planNode{}, visited: map[*planNode]bool{}}
+	p := &plan{c: c, fields: st.Fields, root: doc[0].Plan, rels: map[string]relation{}, derived: map[string][]*planNode{},
+		subplans: map[string]*planNode{}, visited: map[*planNode]bool{}}
 	ctes := map[string]*planNode{}
 	var scans []*planNode
 	walk(p.root, func(n *planNode) {
 		if name, ok := strings.CutPrefix(n.SubplanName, "CTE "); ok {
 			ctes[strings.ToLower(name)] = n
 		}
+		p.indexSubplan(n)
 		alias := strings.ToLower(n.Alias)
 		switch {
 		case n.Relation != "":
@@ -78,6 +91,36 @@ func (c *Catalog) parsePlan(planJSON []byte) (*plan, error) {
 		}
 	}
 	return p, nil
+}
+
+func (p *plan) indexSubplan(n *planNode) {
+	m := subplanRef.FindStringSubmatch(n.SubplanName)
+	if m == nil || m[1] == "" {
+		return
+	}
+	p.subplans[strings.ToLower(m[1])+" "+m[2]] = n
+	for _, param := range initplanParams.FindAllString(n.SubplanName, -1) {
+		p.subplans[param] = n
+	}
+}
+
+// subplansTainted checks the subplans an expression uses. A $n that names
+// no InitPlan is a parameter of the statement, whose value the caller sent.
+func (p *plan) subplansTainted(expr string) bool {
+	for _, m := range subplanRef.FindAllStringSubmatch(expr, -1) {
+		ref := "$" + m[3]
+		if m[1] != "" {
+			ref = strings.ToLower(m[1]) + " " + m[2]
+		}
+		n, ok := p.subplans[ref]
+		switch {
+		case !ok && m[1] != "":
+			return true // a subplan the plan does not show
+		case ok && p.nodeTainted(n):
+			return true
+		}
+	}
+	return false
 }
 
 func walk(n *planNode, f func(*planNode)) {
@@ -106,8 +149,8 @@ var setNodes = map[string]bool{"Append": true, "Merge Append": true, "Recursive 
 // expression, followed through subqueries, CTEs and set operations, reads a
 // masked column, a whole row of a marked object, or something the plan does
 // not show (a VALUES list, an unknown alias).
-func (c *Catalog) PlanTaint(planJSON []byte, cols []int) ([]bool, error) {
-	p, err := c.parsePlan(planJSON)
+func (c *Catalog) PlanTaint(planJSON []byte, st *Statement, cols []int) ([]bool, error) {
+	p, err := c.parsePlan(planJSON, st)
 	if err != nil {
 		return nil, err
 	}
@@ -120,13 +163,16 @@ func (c *Catalog) PlanTaint(planJSON []byte, cols []int) ([]bool, error) {
 }
 
 func (p *plan) columnTainted(n *planNode, i int) bool {
-	if i >= len(n.Output) {
-		return true
+	set := setNodes[n.NodeType]
+	switch {
+	case i < len(n.Output):
+		if p.exprTainted(n.Output[i]) {
+			return true
+		}
+	case !set || len(n.Output) > 0:
+		return true // the plan does not show this column
 	}
-	if p.exprTainted(n.Output[i]) {
-		return true
-	}
-	if setNodes[n.NodeType] {
+	if set {
 		for _, ch := range children(n) {
 			if p.columnTainted(ch, i) {
 				return true
@@ -142,7 +188,7 @@ func (p *plan) exprTainted(expr string) bool {
 	if err != nil {
 		return true
 	}
-	if len(sc.Match(p.c.Policy.Fields())) > 0 || len(sc.Match(p.c.Tainted)) > 0 {
+	if len(sc.Match(p.fields)) > 0 || len(sc.Match(p.c.Tainted)) > 0 || p.subplansTainted(expr) {
 		return true
 	}
 	for _, fn := range sc.Calls() {
@@ -213,8 +259,8 @@ var bareColumn = regexp.MustCompile(`^(("[^"]+"|[\w$]+)\.)?("[^"]+"|[\w$]+)$`)
 // masked data (a whole row of a marked object, an expression over a masked
 // column) that it could store. Bare column outputs are skipped: scans list
 // every column of the table they read, whether the write uses it or not.
-func (c *Catalog) PlanWriteTaint(planJSON []byte) (bool, error) {
-	p, err := c.parsePlan(planJSON)
+func (c *Catalog) PlanWriteTaint(planJSON []byte, st *Statement) (bool, error) {
+	p, err := c.parsePlan(planJSON, st)
 	if err != nil {
 		return false, err
 	}

@@ -103,7 +103,7 @@ func (s *session) preflight(cat *mask.Catalog, st *mask.Statement, req MaskedSQL
 		return nil, nil
 	}
 	if req.Write && s.dbType == model.Postgres && len(st.Cites) > 0 {
-		if err := s.checkPgWrite(cat, req); err != nil {
+		if err := s.checkPgWrite(cat, st, req); err != nil {
 			return nil, err
 		}
 	}
@@ -116,7 +116,7 @@ func (s *session) preflight(cat *mask.Catalog, st *mask.Statement, req MaskedSQL
 	}
 	d := cat.Decide(st, origins)
 	if len(d.Explain) > 0 {
-		tainted := s.planTaint(cat, req, d.Explain)
+		tainted := s.planTaint(cat, st, req, d.Explain)
 		for k, i := range d.Explain {
 			d.Masked[i] = d.Masked[i] || tainted[k]
 		}
@@ -126,7 +126,7 @@ func (s *session) preflight(cat *mask.Catalog, st *mask.Statement, req MaskedSQL
 
 // planTaint decides PostgreSQL columns without origin from the plan. If the
 // plan cannot be read, the columns are masked.
-func (s *session) planTaint(cat *mask.Catalog, req MaskedSQL, cols []int) []bool {
+func (s *session) planTaint(cat *mask.Catalog, st *mask.Statement, req MaskedSQL, cols []int) []bool {
 	all := func() []bool {
 		out := make([]bool, len(cols))
 		for i := range out {
@@ -138,7 +138,7 @@ func (s *session) planTaint(cat *mask.Catalog, req MaskedSQL, cols []int) []bool
 	if err != nil {
 		return all()
 	}
-	tainted, err := cat.PlanTaint(plan, cols)
+	tainted, err := cat.PlanTaint(plan, st, cols)
 	if err != nil {
 		return all()
 	}
@@ -147,11 +147,11 @@ func (s *session) planTaint(cat *mask.Catalog, req MaskedSQL, cols []int) []bool
 
 // checkPgWrite refuses a PostgreSQL write whose plan computes something
 // from masked data it could store elsewhere (row_to_json(u), u::text, ...).
-func (s *session) checkPgWrite(cat *mask.Catalog, req MaskedSQL) error {
+func (s *session) checkPgWrite(cat *mask.Catalog, st *mask.Statement, req MaskedSQL) error {
 	plan, err := s.pgExplain(req.Query, len(req.Args))
 	if err == nil {
 		var tainted bool
-		if tainted, err = cat.PlanWriteTaint(plan); err == nil && !tainted {
+		if tainted, err = cat.PlanWriteTaint(plan, st); err == nil && !tainted {
 			return nil
 		}
 	}

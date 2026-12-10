@@ -43,11 +43,17 @@ type Catalog struct {
 	// Views are the marked, untainted views whose derived masked columns
 	// the origin engines still have to work out (see WithDerived).
 	Views []Object
+	// fields are the masked column names; derived holds, per view, the
+	// names of its columns that carry masked values. A derived name only
+	// counts in statements that cite its view: a view column called "name"
+	// must not make every "name" suspicious.
+	fields  map[string]bool
+	derived map[string]map[string]bool
 }
 
 // BuildCatalog works out the closure of marked and tainted objects.
 func BuildCatalog(dbType model.DBType, pol *Policy, objs []Object) *Catalog {
-	c := &Catalog{DB: dbType, Policy: pol, Marked: map[string]bool{}, Tainted: map[string]bool{}}
+	c := &Catalog{DB: dbType, Policy: pol, Marked: map[string]bool{}, Tainted: map[string]bool{}, fields: pol.Fields()}
 	for t := range pol.Tables() {
 		c.Marked[t] = true
 	}
@@ -98,7 +104,7 @@ func (c *Catalog) taints(o Object, sc *guard.Scan) bool {
 	if c.DB.MaskMode() == model.MaskStrict {
 		// The engine cannot trace columns: a definition that names a masked
 		// column, or expands rows in a way names cannot follow, hides them.
-		return len(sc.Match(c.Policy.Fields())) > 0 || strictRowExpansion(sc) != ""
+		return len(sc.Match(c.fields)) > 0 || strictRowExpansion(sc) != ""
 	}
 	// Origin engines see through views, but not into routines, and SQLite
 	// and SQL Server report wrong origins for some set operations.
@@ -143,7 +149,40 @@ func untrustedOrigins(dbType model.DBType, sc *guard.Scan) bool {
 func (c *Catalog) WithDerived(rules []Rule) *Catalog {
 	out := *c
 	out.Policy = c.Policy.With(rules)
+	out.derived = map[string]map[string]bool{}
+	for t, fs := range c.derived {
+		out.derived[t] = fs
+	}
+	for _, r := range rules {
+		if out.derived[r.Table] == nil {
+			out.derived[r.Table] = map[string]bool{}
+		}
+		out.derived[r.Table][r.Field] = true
+	}
 	return &out
+}
+
+// fieldsFor returns the masked names that count for a statement citing the
+// given objects: the masked columns, plus the derived columns of the views
+// it cites.
+func (c *Catalog) fieldsFor(cites []string) map[string]bool {
+	extra := false
+	for _, o := range cites {
+		extra = extra || len(c.derived[o]) > 0
+	}
+	if !extra {
+		return c.fields
+	}
+	out := map[string]bool{}
+	for f := range c.fields {
+		out[f] = true
+	}
+	for _, o := range cites {
+		for f := range c.derived[o] {
+			out[f] = true
+		}
+	}
+	return out
 }
 
 // Taint marks objects the gateway could not describe.
@@ -162,5 +201,5 @@ func (c *Catalog) ColumnMasked(schema, table, column string) bool {
 	if c.Policy.Match(schema, table, column) || c.Tainted[key(table)] {
 		return true
 	}
-	return c.Strict() && c.Policy.Fields()[key(column)]
+	return c.Strict() && c.fields[key(column)]
 }

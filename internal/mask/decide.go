@@ -73,7 +73,7 @@ func (c *Catalog) originMasked(o Origin) bool {
 // marked object, or when it reads an object the gateway cannot see through.
 // Otherwise count(*), upper(name) or to_char(created_at) stay readable.
 func (c *Catalog) unknownMasked(st *Statement, o Origin) bool {
-	return c.Policy.Fields()[key(o.Name)] || len(st.Mentions) > 0 || st.RowRisk || st.CitesTainted
+	return st.Fields[key(o.Name)] || len(st.Mentions) > 0 || st.RowRisk || st.CitesTainted
 }
 
 // MaskedNames returns the names of the masked columns.
@@ -92,7 +92,7 @@ func MaskedNames(names []string, masked []bool) []string {
 func (c *Catalog) ByName(names []string) []bool {
 	out := make([]bool, len(names))
 	for i, n := range names {
-		out[i] = c.Policy.Fields()[key(n)]
+		out[i] = c.fields[key(n)]
 	}
 	return out
 }

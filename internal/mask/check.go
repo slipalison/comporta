@@ -73,6 +73,9 @@ func matchAny(patterns []string, name string) bool {
 // Statement is one statement seen through the catalog.
 type Statement struct {
 	Scan *guard.Scan
+	// Fields are the masked names that count for this statement (see
+	// Catalog.fieldsFor).
+	Fields map[string]bool
 	// Mentions are the masked column names (derived ones included) the
 	// statement names anywhere.
 	Mentions []string
@@ -88,7 +91,9 @@ type Statement struct {
 
 // Analyze relates a statement to the catalog.
 func (c *Catalog) Analyze(sc *guard.Scan) *Statement {
-	st := &Statement{Scan: sc, Mentions: sc.Match(c.Policy.Fields()), Cites: sc.Match(c.Marked)}
+	st := &Statement{Scan: sc, Cites: sc.Match(c.Marked)}
+	st.Fields = c.fieldsFor(st.Cites)
+	st.Mentions = sc.Match(st.Fields)
 	st.CitesTainted = len(sc.Match(c.Tainted)) > 0
 	if len(st.Cites) > 0 {
 		st.RowRisk = nestedSelectionStar(sc) || sc.HasSequence("FOR", "JSON") || sc.HasSequence("FOR", "XML") ||
