@@ -814,7 +814,7 @@ function renderMasks() {
   const rest = n - shown;
   if (rest <= 0) setMaskOpen(false);
   const open = maskOpen();
-  maskChips.innerHTML = (open ? state.masks : state.masks.slice(0, shown)).map(maskChip).join("");
+  maskChips.innerHTML = (open ? state.masks : state.masks.slice(0, shown)).map((m, i) => maskChip(m, i)).join("");
   maskChips.hidden = n === 0;
   maskMore.hidden = rest <= 0;
   maskMore.textContent = open ? t("mask.less") : t("mask.more", { n: rest });
@@ -830,7 +830,8 @@ function renderMaskHelp(n) {
   const mode = maskMode($("#c-type").value);
   const help = $("#mask-help");
   // Markup from i18n.js only: the sentence shows what a code looks like.
-  help.innerHTML = mode && n ? t(mode === "strict" ? "mask.strict" : "mask.origin") : "";
+  const sentence = mode === "strict" ? "mask.strict" : "mask.origin";
+  help.innerHTML = mode && n ? t(sentence) : "";
   help.hidden = !n;
   $("#mask-none").hidden = n > 0;
   maskField.setAttribute("aria-describedby", n ? "mask-help" : "mask-none");
@@ -1307,7 +1308,7 @@ function pickMissing(c) {
 
 function pickGroup(title, list, all = "") {
   if (!list.length) return "";
-  return `<fieldset class="pick-group"><legend>${esc(title)}</legend>${all}<ul class="pick-list">${list.map(pickRow).join("")}</ul></fieldset>`;
+  return `<fieldset class="pick-group"><legend>${esc(title)}</legend>${all}<ul class="pick-list">${list.map((c) => pickRow(c)).join("")}</ul></fieldset>`;
 }
 
 // renderPick draws the answer: first the chosen columns it does not hold
@@ -1381,7 +1382,8 @@ function parseManual(text) {
   const parts = object.split(".");
   if (cut < 0 || !field || parts.length > 2 || parts.some((p) => !p.trim())) return null;
   if (object.length > MASK_PART_MAX || field.length > MASK_PART_MAX) return null;
-  const control = [...v].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127);
+  // [...v] walks code points, so astral characters come whole (never control).
+  const control = [...v].some((ch) => ch.codePointAt(0) < 32 || ch.codePointAt(0) === 127);
   return control ? null : { object, field };
 }
 
