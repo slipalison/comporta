@@ -107,9 +107,18 @@ func TestBuildCatalogStrict(t *testing.T) {
 	ch := BuildCatalog(model.ClickHouse, usersPolicy(), []Object{
 		{Name: "mv", Kind: KindView, Known: true, Definition: "CREATE MATERIALIZED VIEW db.mv TO db.copy (`d` String) AS SELECT cpf AS d FROM db.users"},
 		{Name: "dist", Kind: KindTable, Known: true, Definition: "CREATE TABLE db.dist (`cpf` String) ENGINE = Distributed('c', 'db', 'users')"},
+		// Regression: Merge picks sources by regular expression.
+		{Name: "m_users", Kind: KindTable, Known: true, Definition: "CREATE TABLE db.m_users (`id` UInt64, `cpf` String) ENGINE = Merge('db', '^u.ers$')"},
+		{Name: "m_safe", Kind: KindTable, Known: true, Definition: "CREATE TABLE db.m_safe (`id` UInt64) ENGINE = Merge('db', '^u.ers$')"},
 	})
-	if !ch.Tainted["copy"] || !ch.Marked["dist"] {
+	if !ch.Tainted["copy"] || !ch.Marked["dist"] || !ch.Marked["m_users"] || ch.Marked["m_safe"] {
 		t.Errorf("clickhouse: tainted %v marked %v", ch.Tainted, ch.Marked)
+	}
+	if ch.Tainted["dist"] || ch.Tainted["m_users"] {
+		t.Error("by-name proxies keep masking by name")
+	}
+	if r := check(t, ch, "SELECT tuple(*) FROM m_users"); r == "" {
+		t.Error("tuple(*) over a Merge table must be refused")
 	}
 	if !ch.ColumnMasked("db", "anything", "cpf") || ch.ColumnMasked("db", "users", "name") {
 		t.Error("strict describe masks by name")
@@ -206,6 +215,11 @@ func TestCheckStrict(t *testing.T) {
 		{model.ClickHouse, "SELECT * FROM mergeTreeIndex(db, users)", "mergetreeindex() is not available"},
 		{model.ClickHouse, "SELECT dictGet('users', concat('c', 'pf'), 1)", "dictget() reads users"},
 		{model.ClickHouse, "SELECT dictGet('countries', 'name', 1)", ""},
+		{model.ClickHouse, "SELECT dictGet('db.users', 'name', 1)", "dictget() reads users"},
+		// Regression: a computed name could be any dictionary.
+		{model.ClickHouse, "SELECT dictGet(concat('d_u', 'sers'), concat('c', 'pf'), toUInt64(1))", "plain name"},
+		{model.ClickHouse, "SELECT dictGetOrDefault(name, 'x', 1, '') FROM countries", ""},
+		{model.ClickHouse, "SELECT joinGet(if(1, 'users', 'x'), 'name', 1)", "plain name"},
 		{model.ClickHouse, "SELECT tuple(*) FROM orders", ""},
 		{model.ClickHouse, "SELECT count() FROM users", ""},
 	}
@@ -233,6 +247,21 @@ func TestCheckOriginAndWrites(t *testing.T) {
 		{model.Postgres, `SELECT * FROM "crosstab"('select 1')`, "crosstab() is not available"},
 		{model.SQLServer, "SELECT * FROM sys.dm_db_stats_histogram(1, 1)", "dm_db_stats_histogram is not available"},
 		{model.SQLite, "SELECT * FROM sqlite_stat4", "sqlite_stat4 is not available"},
+		// Regression: code whose reads are not in the command, refused whatever it names.
+		{model.SQLServer, "EXEC('SELECT cp' + 'f FROM us' + 'ers')", "EXEC is not available"},
+		{model.SQLServer, "EXECUTE sp_executesql N'SELECT 1'", "EXECUTE is not available"},
+		{model.SQLServer, "INSERT INTO orders (note) EXEC('SELECT 1')", "exec is not available"},
+		{model.SQLServer, "SELECT * FROM OPENROWSET('SQLNCLI', 'x', 'SELECT 1')", "openrowset() is not available"},
+		{model.Postgres, "EXECUTE stmt", "EXECUTE is not available"},
+		{model.Postgres, "PREPARE p AS SELECT * FROM users", "PREPARE is not available"},
+		{model.Postgres, "FETCH ALL FROM c", "FETCH is not available"},
+		{model.Postgres, "DECLARE c CURSOR WITH HOLD FOR SELECT * FROM users", "DECLARE is not available"},
+		{model.Postgres, "CALL p(NULL)", "CALL is not available"},
+		{model.Postgres, "DO $$ BEGIN EXECUTE 'SELECT 1'; END $$", "DO is not available"},
+		{model.Postgres, "COPY (SELECT name FROM orders) TO STDOUT", "COPY is not available"},
+		{model.MySQL, "CALL p()", "CALL is not available"},
+		{model.MySQL, "EXECUTE s", "EXECUTE is not available"},
+		{model.Oracle, "CALL p()", "CALL is not available"},
 		// Writes.
 		{model.Postgres, "UPDATE users SET name = 'x' WHERE id = 1", ""},
 		{model.Postgres, "UPDATE users SET name = 'x' WHERE cpf = '1'", "cannot name masked columns (cpf"},

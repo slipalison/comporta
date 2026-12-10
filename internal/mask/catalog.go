@@ -12,8 +12,9 @@ const (
 	KindView    = "view"
 	KindRoutine = "routine"
 	KindSynonym = "synonym"
-	// KindTable is a table whose DDL reads other tables: ClickHouse
-	// Distributed, Merge, Buffer, Dictionary and materialized views.
+	// KindTable is a ClickHouse table that reads other tables' columns by
+	// name: Distributed, Merge, Buffer. (Materialized views, live views and
+	// dictionaries can rename columns, so they are views.)
 	KindTable = "table"
 )
 
@@ -67,7 +68,7 @@ func BuildCatalog(dbType model.DBType, pol *Policy, objs []Object) *Catalog {
 		}
 	}
 	c.fixedPoint(objs, func(i int) bool {
-		return scans[i] == nil || len(scans[i].Match(c.Marked)) > 0
+		return scans[i] == nil || len(scans[i].Match(c.Marked)) > 0 || c.proxiesField(objs[i], scans[i])
 	}, c.Marked)
 	c.fixedPoint(objs, func(i int) bool {
 		return c.Marked[key(objs[i].Name)] && c.taints(objs[i], scans[i])
@@ -96,10 +97,21 @@ func (c *Catalog) fixedPoint(objs []Object, in func(i int) bool, set map[string]
 	}
 }
 
+// proxiesField reports a by-name proxy table (ClickHouse Merge, Distributed,
+// Buffer) with a column named like a masked one. Merge picks its sources by
+// regular expression, which names cannot follow; but a proxy reads columns
+// by name, so the column list is what tells whether it can carry them.
+func (c *Catalog) proxiesField(o Object, sc *guard.Scan) bool {
+	return o.Kind == KindTable && len(sc.Match(c.fields)) > 0
+}
+
 // taints decides whether a marked object hides where its data comes from.
 func (c *Catalog) taints(o Object, sc *guard.Scan) bool {
 	if sc == nil || len(sc.Match(c.Tainted)) > 0 {
 		return true
+	}
+	if o.Kind == KindTable {
+		return false // columns keep their names: masking by name holds
 	}
 	if c.DB.MaskMode() == model.MaskStrict {
 		// The engine cannot trace columns: a definition that names a masked

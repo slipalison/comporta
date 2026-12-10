@@ -63,7 +63,7 @@ const oracleSourceQuery = `SELECT s.owner, s.name, s.text FROM all_source s
 	ORDER BY s.owner, s.name, s.type, s.line`
 
 const clickhouseObjectsQuery = `SELECT database, name,
-	if(engine IN ('View', 'MaterializedView'), 'view', 'table'), create_table_query FROM system.tables
+	if(engine IN ('Distributed', 'Merge', 'Buffer'), 'table', 'view'), create_table_query FROM system.tables
 	WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')
 	  AND engine IN ('View', 'MaterializedView', 'LiveView', 'WindowView', 'Distributed', 'Merge', 'Buffer', 'Dictionary')`
 

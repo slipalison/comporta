@@ -143,6 +143,14 @@ func TestScanCompoundAndSequences(t *testing.T) {
 	}
 }
 
+func TestScanCallArgs(t *testing.T) {
+	s := mustScan(t, model.ClickHouse, "SELECT dictGet('db.d', 'a', 1), joinGet(db.`j`, 'b', 2), dictGet(concat('d_', 'u'), 'c', 3), dictHas('d')")
+	want := []Call{{"dictget", "db.d"}, {"joinget", "DB.j"}, {"dictget", ""}, {"concat", "d_"}, {"dicthas", "d"}}
+	if got := s.CallArgs(); !slices.Equal(got, want) {
+		t.Fatalf("calls %v, want %v", got, want)
+	}
+}
+
 func TestScanCallsRefsAndAliases(t *testing.T) {
 	s := mustScan(t, model.Postgres, `SELECT pg_catalog.query_to_xml('x', true, true, ''), "ts_stat"('y'), u.cpf, u.* FROM users u`)
 	if calls := s.Calls(); !slices.Contains(calls, "query_to_xml") || !slices.Contains(calls, "ts_stat") {

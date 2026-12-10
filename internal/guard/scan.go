@@ -166,12 +166,64 @@ func (s *Scan) Match(set map[string]bool) []string {
 // identifier followed by "(".
 func (s *Scan) Calls() []string {
 	var out []string
+	for _, i := range s.callIndexes() {
+		out = append(out, strings.ToLower(s.toks[i].text))
+	}
+	return out
+}
+
+// Call is a function call and its first argument, when that argument is a
+// plain name: a string literal or an identifier, optionally qualified
+// ('db.t', db.t; unquoted words upper case). Name is empty when the
+// argument is anything else.
+type Call struct {
+	Func, Name string
+}
+
+// CallArgs returns every call with its first argument (see Call).
+func (s *Scan) CallArgs() []Call {
+	var out []Call
+	for _, fn := range s.callIndexes() {
+		out = append(out, Call{Func: strings.ToLower(s.toks[fn].text), Name: s.plainArg(fn + 2)})
+	}
+	return out
+}
+
+func (s *Scan) callIndexes() []int {
+	var out []int
 	for i, t := range s.toks {
 		if (t.kind == tkWord || t.kind == tkIdent) && s.kind(i+1) == tkLParen {
-			out = append(out, strings.ToLower(t.text))
+			out = append(out, i)
 		}
 	}
 	return out
+}
+
+// plainArg reads a name argument starting at i, or "".
+func (s *Scan) plainArg(i int) string {
+	var parts []string
+	for ; ; i += 2 {
+		k := s.kind(i)
+		if k != tkString && k != tkWord && k != tkIdent {
+			return ""
+		}
+		parts = append(parts, s.toks[i].text)
+		if s.kind(i+1) != tkDot {
+			break
+		}
+	}
+	if end := s.kind(i + 1); end != tkComma && end != tkRParen {
+		return ""
+	}
+	return strings.Join(parts, ".")
+}
+
+// Verb returns the statement's first code word, upper case, or "".
+func (s *Scan) Verb() string {
+	if len(s.toks) == 0 || s.toks[0].kind != tkWord {
+		return ""
+	}
+	return s.toks[0].text
 }
 
 // Words returns the code words, upper case, and quoted identifiers, as

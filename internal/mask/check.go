@@ -33,11 +33,21 @@ func list(names []string) string { return strings.Join(names, ", ") }
 var deniedCalls = map[model.DBType][]string{
 	model.Postgres: {"query_to_xml*", "table_to_xml*", "cursor_to_xml*", "schema_to_xml*", "database_to_xml*",
 		"dblink*", "ts_stat", "ts_rewrite", "crosstab*", "connectby", "pg_mcv_list_items"},
-	model.Oracle: {"xmlquery", "xmltable", "sys_xmlgen"},
+	model.Oracle:    {"xmlquery", "xmltable", "sys_xmlgen"},
+	model.SQLServer: {"openrowset", "openquery", "opendatasource"},
 	model.ClickHouse: {"remote", "remotesecure", "cluster", "clusterallreplicas", "url", "urlcluster", "file",
 		"filecluster", "s3*", "hdfs*", "mysql", "postgresql", "jdbc", "odbc", "executable", "input", "merge",
 		"azureblobstorage*", "gcs*", "iceberg*", "deltalake*", "hudi*", "mongodb", "redis", "sqlite",
 		"mergetreeindex", "mergetreeprojection"},
+}
+
+// Statements that run stored or textual code, or read through server-side
+// state another call set up (prepared statements, cursors): what they read
+// is not in the command, so on a connection with masked columns they are
+// refused whatever they name.
+var deniedVerbs = map[string]bool{
+	"EXEC": true, "EXECUTE": true, "CALL": true, "PREPARE": true, "DO": true, "BEGIN": true,
+	"DECLARE": true, "FETCH": true, "MOVE": true, "COPY": true, "HANDLER": true,
 }
 
 // Packages that run SQL given as text, and catalogs that hold sample values
@@ -45,7 +55,7 @@ var deniedCalls = map[model.DBType][]string{
 // matches a suffix.
 var deniedNames = map[model.DBType][]string{
 	model.Postgres:  {"pg_stats", "pg_statistic", "pg_stats_ext", "pg_stats_ext_exprs", "pg_statistic_ext_data"},
-	model.SQLServer: {"dm_db_stats_histogram", "column_store_segments"},
+	model.SQLServer: {"dm_db_stats_histogram", "column_store_segments", "exec", "execute", "sp_executesql"},
 	model.MySQL:     {"column_statistics", "column_stats", "innodb_ft_index_cache", "innodb_ft_index_table"},
 	model.SQLite:    {"sqlite_stat3", "sqlite_stat4"},
 	model.Oracle: {"dbms_xmlgen", "dbms_sql", "dbms_xmlquery", "*_tab_col_statistics", "*_part_col_statistics",
@@ -53,8 +63,24 @@ var deniedNames = map[model.DBType][]string{
 }
 
 // ClickHouse functions that read a table named in a string: refused when
-// that table (a dictionary or Join table) has masked columns.
-var namedTableCalls = []string{"dictget*", "joinget*"}
+// that table (a dictionary or Join table) has masked columns, or when its
+// name is computed (concat('d_u', 'sers')) and could be any table.
+var namedTableCalls = []string{"dictget*", "joinget*", "dicthas", "dictisin", "dictgethierarchy", "dictgetchildren", "dictgetdescendants"}
+
+func (c *Catalog) checkNamedTables(st *Statement) error {
+	for _, call := range st.Scan.CallArgs() {
+		if !matchAny(namedTableCalls, call.Func) {
+			continue
+		}
+		if call.Name == "" {
+			return refuse("%s() is only available with the table written as a plain name on a connection with masked columns: a computed name could be a table with masked columns.", call.Func)
+		}
+		if _, name := splitObject(call.Name); c.Marked[name] {
+			return refuse("%s() reads %s, which has masked columns, by name. JOIN the table instead, without naming the masked columns.", call.Func, name)
+		}
+	}
+	return nil
+}
 
 func matchPattern(pattern, name string) bool {
 	switch {
@@ -156,12 +182,17 @@ func (c *Catalog) Check(an guard.Analysis, st *Statement) error {
 }
 
 func (c *Catalog) checkDenied(st *Statement) error {
+	if v := st.Scan.Verb(); deniedVerbs[v] {
+		return refuse("%s is not available on a connection with masked columns: it runs code or reads results that are not in the command (procedures, dynamic SQL, prepared statements, cursors), which the gateway cannot check. Write the query itself.", v)
+	}
 	for _, fn := range st.Scan.Calls() {
 		if matchAny(deniedCalls[c.DB], fn) {
 			return refuse("%s() is not available on a connection with masked columns: it runs SQL given as text or reads data from outside the database, which the gateway cannot check. Query the tables directly.", fn)
 		}
-		if c.DB == model.ClickHouse && matchAny(namedTableCalls, fn) && len(st.Cites) > 0 {
-			return refuse("%s() reads %s, which has masked columns, by name. JOIN the table instead, without naming the masked columns.", fn, list(st.Cites))
+	}
+	if c.DB == model.ClickHouse {
+		if err := c.checkNamedTables(st); err != nil {
+			return err
 		}
 	}
 	for _, w := range st.Scan.Words() {
