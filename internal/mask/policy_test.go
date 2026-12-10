@@ -393,3 +393,28 @@ func TestPolicyUnqualified(t *testing.T) {
 		t.Error("nothing to drop keeps the policy")
 	}
 }
+
+func TestGeneratedRules(t *testing.T) {
+	pol := Compile([]model.Mask{{Object: "public.users", Field: "cpf"}})
+	gens := []Generated{
+		{Schema: "public", Table: "users", Column: "digits", Expr: "replace(cpf, '.', '')", Known: true},
+		{Schema: "public", Table: "users", Column: "last4", Expr: "right(digits, 4)", Known: true},
+		{Schema: "public", Table: "users", Column: "up", Expr: "upper(name)", Known: true},
+		{Schema: "public", Table: "users", Column: "v", Known: false},
+		{Schema: "public", Table: "orders", Column: "d", Expr: "replace(cpf, '.', '')", Known: true},
+		{Schema: "other", Table: "users", Column: "x", Expr: "cpf", Known: true},
+	}
+	got := map[string]bool{}
+	for _, r := range GeneratedRules(model.Postgres, pol, gens) {
+		got[r.Table+"."+r.Field] = true
+	}
+	want := map[string]bool{"users.digits": true, "users.last4": true, "users.v": true}
+	if len(got) != len(want) {
+		t.Fatalf("rules %v, want %v", got, want)
+	}
+	for k := range want {
+		if !got[k] {
+			t.Errorf("missing %s in %v", k, got)
+		}
+	}
+}

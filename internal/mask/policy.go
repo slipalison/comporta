@@ -89,6 +89,22 @@ func (p *Policy) Match(schema, table, field string) bool {
 	return false
 }
 
+// TableRules returns the rules that apply to schema.table (an unknown
+// schema "" matches every rule of the table).
+func (p *Policy) TableRules(schema, table string) []Rule {
+	if p == nil {
+		return nil
+	}
+	schema = strings.ToLower(schema)
+	var out []Rule
+	for _, r := range p.rules[strings.ToLower(table)] {
+		if r.Schema == "" || schema == "" || r.Schema == schema {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // Fields is the set of masked column names, lower case.
 func (p *Policy) Fields() map[string]bool {
 	if p == nil {

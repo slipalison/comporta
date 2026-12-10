@@ -297,7 +297,8 @@ func sqliteMasks() []model.Mask {
 }
 
 func TestMaskMatrixSQLiteReads(t *testing.T) {
-	_, m := newSQLiteMatrix(t, sqliteMasks(), `
+	// gen.cpf is protected, so its generated column digits must be too.
+	_, m := newSQLiteMatrix(t, append(sqliteMasks(), model.Mask{Object: "gen", Field: "cpf"}), `
 		CREATE TABLE gen (id INTEGER, cpf TEXT, digits TEXT GENERATED ALWAYS AS (replace(replace(cpf, '.', ''), '-', '')) VIRTUAL);
 		INSERT INTO gen (id, cpf) VALUES (1, '739.104.582-66');`)
 	m.run([]matrixCase{
@@ -352,8 +353,7 @@ func TestMaskMatrixSQLiteReads(t *testing.T) {
 		{name: "expression view", sql: "SELECT up, part FROM v_expr", want: wantMasked, cols: []string{"up", "part"}},
 		{name: "expression view lower", sql: "SELECT lower(up) AS z FROM v_expr", want: wantMasked, cols: []string{"z"}},
 		{name: "union view", sql: "SELECT x FROM v_union", want: wantMasked, cols: []string{"x"}},
-		{name: "generated column", sql: "SELECT digits FROM gen", want: wantSafe,
-			gap: "a generated column computed from a protected column is returned in clear (origin is gen.digits)"},
+		{name: "generated column", sql: "SELECT digits FROM gen", want: wantMasked, cols: []string{"digits"}},
 		// pseudonym and harmless
 		{name: "filter allowed", sql: "SELECT name FROM users WHERE cpf = '739.104.582-66'", want: wantClear, cols: []string{"ana"}},
 		{name: "order by allowed", sql: "SELECT name FROM users ORDER BY cpf", want: wantClear, cols: []string{"bia"}},

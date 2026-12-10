@@ -165,6 +165,11 @@ func (s *session) catalog(pol *mask.Policy) (*mask.Catalog, error) {
 		}
 		pol = pol.With(inherited)
 	}
+	generated, err := s.generatedRules(pol)
+	if err != nil {
+		return nil, err
+	}
+	pol = pol.With(generated)
 	objs, err := catalogObjects(s.ctx, s.conn, s.dbType)
 	if err != nil {
 		return nil, err
