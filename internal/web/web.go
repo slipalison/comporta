@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/slipalison/comporta/internal/db"
 	"github.com/slipalison/comporta/internal/model"
@@ -67,6 +69,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/connections/{id}", s.updateConnection)
 	mux.HandleFunc("DELETE /api/connections/{id}", s.deleteConnection)
 	mux.HandleFunc("POST /api/test", s.testConnection)
+	mux.HandleFunc("POST /api/columns", s.listColumns)
 	mux.HandleFunc("GET /api/audit", s.listAudit)
 	mux.HandleFunc("GET /api/audit/stats", s.auditStats)
 	mux.HandleFunc("GET /api/audit/export", s.exportAudit)
@@ -142,8 +145,9 @@ func writeErr(w http.ResponseWriter, status int, err error) {
 	writeJSON(w, status, body)
 }
 
-// connView is a connection as the API shows it: the DSN masked and the
-// Entra ID secret replaced by whether there is one.
+// connView is a connection as the API shows it: the DSN masked, the
+// Entra ID secret replaced by whether there is one, and masks always an
+// array (never null), so the UI can read it without a check.
 type connView struct {
 	model.Connection
 	Entra     *entraView `json:"entra,omitempty"` // shadows Connection.Entra
@@ -160,6 +164,9 @@ type entraView struct {
 
 func view(c model.Connection) connView {
 	v := connView{Connection: c, DSNMasked: db.MaskDSN(c.DSN)}
+	if v.Masks == nil {
+		v.Masks = []model.Mask{}
+	}
 	if e := c.Entra; e != nil {
 		v.Entra = &entraView{TenantID: e.TenantID, ClientID: e.ClientID, Credential: e.Credential,
 			Username: e.Username, HasSecret: e.Secret != ""}
@@ -197,6 +204,9 @@ type connInput struct {
 	// (an older client) keeps the connection's current sign-in.
 	Auth  *string     `json:"auth"`
 	Entra *entraInput `json:"entra"`
+	// Masks replaces the masked columns; a body without the key (the card
+	// toggles, an older client) keeps them.
+	Masks *[]model.Mask `json:"masks"`
 }
 
 // entraInput is the service principal as the form sends it. A blank Secret
@@ -223,6 +233,15 @@ const (
 	fieldDSN           = "dsn"
 	fieldEntraSecret   = "entra.secret"
 	fieldEntraUsername = "entra.username"
+	fieldMasks         = "masks"
+)
+
+const (
+	// maxMasks is how many columns one connection may mask: the list goes
+	// to the AI in list_connections and is checked on every statement.
+	maxMasks = 200
+	// maxMaskName bounds the object and the field of a mask, in characters.
+	maxMaskName = 200
 )
 
 // fieldError is a validation error the UI shows next to one form field.
@@ -277,6 +296,11 @@ func (s *Server) apply(in connInput, c *model.Connection) error {
 	if err := applyAuth(in.Auth, in.Entra, t, saved, c); err != nil {
 		return err
 	}
+	masks, err := applyMasks(in.Masks, t, saved.Masks)
+	if err != nil {
+		return err
+	}
+	c.Masks = masks
 	c.Name, c.Type, c.Description, c.Database = in.Name, t, strings.TrimSpace(in.Description), strings.TrimSpace(in.Database)
 	c.Enabled, c.AllowInsert, c.AllowUpdate, c.AllowDelete, c.AllowDDL = in.Enabled, in.AllowInsert, in.AllowUpdate, in.AllowDelete, in.AllowDDL
 	c.MaxRows, c.TimeoutSec = in.MaxRows, in.TimeoutSec
@@ -410,6 +434,86 @@ func entraSecret(e *model.Entra, t model.DBType, saved model.Connection, dsn str
 	return nil
 }
 
+// applyMasks validates the masked columns for a connection of type t. A nil
+// list keeps the saved ones, which must still fit the type: changing the type
+// to one that cannot mask is refused while columns are masked, rather than
+// dropping the protection silently. Entries are trimmed and duplicates
+// (case-insensitive) dropped; the result is never nil.
+func applyMasks(in *[]model.Mask, t model.DBType, saved []model.Mask) ([]model.Mask, error) {
+	masks := saved
+	if in != nil {
+		masks = *in
+	}
+	if len(masks) > 0 && t.MaskMode() == "" {
+		return nil, errMaskUnsupported(t)
+	}
+	if in == nil {
+		if masks == nil {
+			masks = []model.Mask{}
+		}
+		return masks, nil
+	}
+	return cleanMasks(masks, t)
+}
+
+// cleanMasks trims, checks and de-duplicates the masks the form sent.
+func cleanMasks(in []model.Mask, t model.DBType) ([]model.Mask, error) {
+	out := make([]model.Mask, 0, len(in))
+	seen := map[string]bool{}
+	for i, m := range in {
+		m = model.Mask{Object: strings.TrimSpace(m.Object), Field: strings.TrimSpace(m.Field)}
+		if !validMaskName(m.Object) || !validMaskName(m.Field) || (t.IsSQL() && strings.Count(m.Object, ".") > 1) {
+			return nil, errMaskInvalid(i)
+		}
+		key := maskKey(m)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, m)
+	}
+	if len(out) > maxMasks {
+		return nil, errMaskTooMany()
+	}
+	return out, nil
+}
+
+// validMaskName accepts a non-empty name of up to maxMaskName characters
+// without control characters (which would hide what is masked in the UI
+// and in the audit log).
+func validMaskName(s string) bool {
+	if s == "" || utf8.RuneCountInString(s) > maxMaskName {
+		return false
+	}
+	return strings.IndexFunc(s, unicode.IsControl) < 0
+}
+
+// maskKey identifies a mask regardless of case: names compare
+// case-insensitively (see model.Mask).
+func maskKey(m model.Mask) string { return strings.ToLower(maskLabel(m)) }
+
+// maskLabel is a mask as people read it: object.field.
+func maskLabel(m model.Mask) string { return m.Object + "." + m.Field }
+
+func errMaskUnsupported(t model.DBType) error {
+	label := t.Info().Label
+	return &fieldError{Field: fieldMasks, Code: "mask_unsupported", Msg: fmt.Sprintf("%s cannot mask columns: remove the masked columns first", label),
+		Params: map[string]string{"type": label}}
+}
+
+func errMaskTooMany() error {
+	return &fieldError{Field: fieldMasks, Code: "mask_too_many", Msg: fmt.Sprintf("mask at most %d columns per connection", maxMasks),
+		Params: map[string]string{"max": strconv.Itoa(maxMasks)}}
+}
+
+// errMaskInvalid points at the entry by its 0-based position in the list.
+func errMaskInvalid(index int) error {
+	return &fieldError{Field: fieldMasks, Code: "mask_invalid",
+		Msg: fmt.Sprintf("masked column %d is invalid: give the table (or schema.table) and the column, up to %d characters each, without control characters",
+			index+1, maxMaskName),
+		Params: map[string]string{"index": strconv.Itoa(index)}}
+}
+
 func errSecretAgain() error {
 	return &fieldError{Field: fieldEntraSecret, Code: "entra_secret_required",
 		Msg: "the connection now goes to another server: enter the client secret, or the certificate PEM, again"}
@@ -417,9 +521,12 @@ func errSecretAgain() error {
 
 func decodeInput(w http.ResponseWriter, r *http.Request) (connInput, error) {
 	var in connInput
-	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in)
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&in)
 	return in, err
 }
+
+// maxBody bounds a request body; enough for maxMasks masks of full length.
+const maxBody = 1 << 18
 
 func pathID(r *http.Request) (int64, error) {
 	return strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -460,6 +567,9 @@ func (s *Server) createConnection(w http.ResponseWriter, r *http.Request) {
 	detail := fmt.Sprintf("created %s connection; enabled=%t; allowed: %s", c.Type, c.Enabled, joinOps(c.AllowedOps()))
 	if c.Auth == model.AuthEntra && c.Entra != nil {
 		detail += fmt.Sprintf("; auth: entra (%s, tenant %s, client %s)", c.Entra.Credential, c.Entra.TenantID, c.Entra.ClientID)
+	}
+	if len(c.Masks) > 0 {
+		detail += "; masked: " + maskLabels(c.Masks)
 	}
 	s.adminAudit(r, "connection.create", c, detail)
 	s.changed()
@@ -577,7 +687,48 @@ func diff(a, b model.Connection) string {
 			ch = append(ch, "entra.secret: replaced")
 		}
 	}
+	if d := maskChanges(a.Masks, b.Masks); d != "" {
+		ch = append(ch, d)
+	}
 	return strings.Join(ch, "; ")
+}
+
+// maskChanges describes, for the audit log, the masks added and removed.
+func maskChanges(before, after []model.Mask) string {
+	var parts []string
+	if added := masksMissing(after, before); len(added) > 0 {
+		parts = append(parts, "added "+maskLabels(added))
+	}
+	if removed := masksMissing(before, after); len(removed) > 0 {
+		parts = append(parts, "removed "+maskLabels(removed))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "masks: " + strings.Join(parts, "; ")
+}
+
+// masksMissing returns the masks of from that are not in other.
+func masksMissing(from, other []model.Mask) []model.Mask {
+	have := make(map[string]bool, len(other))
+	for _, m := range other {
+		have[maskKey(m)] = true
+	}
+	var out []model.Mask
+	for _, m := range from {
+		if !have[maskKey(m)] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func maskLabels(masks []model.Mask) string {
+	labels := make([]string, len(masks))
+	for i, m := range masks {
+		labels[i] = maskLabel(m)
+	}
+	return strings.Join(labels, ", ")
 }
 
 func authLabel(a model.AuthMethod) string {
@@ -587,68 +738,148 @@ func authLabel(a model.AuthMethod) string {
 	return string(a)
 }
 
-func (s *Server) testConnection(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		ID       int64       `json:"id"`
-		Type     string      `json:"type"`
-		DSN      string      `json:"dsn"`
-		Database string      `json:"database"`
-		Auth     *string     `json:"auth"`
-		Entra    *entraInput `json:"entra"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
+// probeInput is the body of /api/test and /api/columns: the connection as
+// the form has it, and the search of the column picker.
+type probeInput struct {
+	ID       int64       `json:"id"`
+	Type     string      `json:"type"`
+	DSN      string      `json:"dsn"`
+	Database string      `json:"database"`
+	Auth     *string     `json:"auth"`
+	Entra    *entraInput `json:"entra"`
+	Q        string      `json:"q"`
+}
+
+// probe is a connection resolved from the form, to test it or read its
+// catalog. saved is the stored connection (empty without an id), and
+// savedSecret is true when the stored Entra ID secret signs in.
+type probe struct {
+	c, saved    model.Connection
+	savedSecret bool
+}
+
+func decodeProbe(w http.ResponseWriter, r *http.Request) (probeInput, bool) {
+	var in probeInput
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
-		return
+		return in, false
 	}
-	// With an id, what the form leaves blank comes from the saved
-	// connection: the DSN, the Entra ID secret, and the sign-in itself when
-	// the body has no auth.
-	var saved, c model.Connection
+	return in, true
+}
+
+// resolveProbe builds the connection the form describes. With an id, what
+// the form leaves blank comes from the saved connection: the DSN, the Entra
+// ID secret, and the sign-in itself when the body has no auth. On failure it
+// has answered the request and returns false.
+func (s *Server) resolveProbe(w http.ResponseWriter, r *http.Request, in probeInput) (probe, bool) {
+	var p probe
 	if in.ID > 0 {
 		old, err := s.store.GetConnection(r.Context(), in.ID)
 		if err != nil {
 			writeErr(w, http.StatusNotFound, err)
-			return
+			return p, false
 		}
-		saved = old
-		c = model.Connection{DSN: old.DSN, Auth: old.Auth, Entra: old.Entra}
+		p.saved = old
+		p.c = model.Connection{DSN: old.DSN, Auth: old.Auth, Entra: old.Entra}
 	}
-	c.Type, c.Database = model.DBType(in.Type), in.Database
+	p.c.Type, p.c.Database = model.DBType(in.Type), in.Database
 	if dsn := strings.TrimSpace(in.DSN); dsn != "" {
-		c.DSN = dsn
+		p.c.DSN = dsn
 	}
-	if !c.Type.Valid() {
+	if !p.c.Type.Valid() {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("unknown database type %q", in.Type))
-		return
+		return p, false
 	}
-	err := applyAuth(in.Auth, in.Entra, c.Type, saved, &c)
-	if err == nil && c.Auth == model.AuthEntra {
-		err = s.validateDSN(c)
+	err := applyAuth(in.Auth, in.Entra, p.c.Type, p.saved, &p.c)
+	if err == nil && p.c.Auth == model.AuthEntra {
+		err = s.validateDSN(p.c)
 	}
 	if err != nil {
 		testFailed(w, err)
+		return p, false
+	}
+	p.savedSecret = in.ID > 0 && p.c.Auth == model.AuthEntra &&
+		(in.Auth == nil || in.Entra == nil || strings.TrimSpace(in.Entra.Secret) == "")
+	return p, true
+}
+
+// auditSavedSecret records that the saved Entra ID secret signed in: who
+// used it, for what (action, and what in the detail) and where.
+func (s *Server) auditSavedSecret(r *http.Request, p probe, action, what string, err error) {
+	if !p.savedSecret {
 		return
 	}
-	// The saved secret signs in: the audit log says who used it, and where.
-	savedSecret := in.ID > 0 && c.Auth == model.AuthEntra &&
-		(in.Auth == nil || in.Entra == nil || strings.TrimSpace(in.Entra.Secret) == "")
+	result := "ok"
+	if err != nil {
+		result = "failed: " + err.Error()
+	}
+	c := p.c
+	s.adminAudit(r, action, p.saved, fmt.Sprintf("%s %s with the saved Entra ID %s (tenant %s, client %s) at %s: %s",
+		what, c.Type, c.Entra.Credential, c.Entra.TenantID, c.Entra.ClientID, db.MaskDSN(c.DSN), result))
+}
+
+func (s *Server) testConnection(w http.ResponseWriter, r *http.Request) {
+	in, ok := decodeProbe(w, r)
+	if !ok {
+		return
+	}
+	p, ok := s.resolveProbe(w, r, in)
+	if !ok {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	start := time.Now()
-	err = s.reg.Test(ctx, c)
-	if savedSecret {
-		result := "ok"
-		if err != nil {
-			result = "failed: " + err.Error()
-		}
-		s.adminAudit(r, "connection.test_saved_entra_secret", saved, fmt.Sprintf("tested %s with the saved Entra ID %s (tenant %s, client %s) at %s: %s",
-			c.Type, c.Entra.Credential, c.Entra.TenantID, c.Entra.ClientID, db.MaskDSN(c.DSN), result))
-	}
+	err := s.reg.Test(ctx, p.c)
+	s.auditSavedSecret(r, p, "connection.test_saved_entra_secret", "tested", err)
 	if err != nil {
 		testFailed(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ms": time.Since(start).Milliseconds()})
+}
+
+const (
+	// columnsLimit is how many columns the picker gets for one search.
+	columnsLimit = 300
+	// columnsTimeout bounds connecting and reading the catalog.
+	columnsTimeout = 20 * time.Second
+)
+
+// columnsResponse is the answer of /api/columns. Supported is false for a
+// type that cannot mask (and then Columns is empty).
+type columnsResponse struct {
+	OK        bool           `json:"ok"`
+	Supported bool           `json:"supported"`
+	Columns   []db.ColumnRef `json:"columns"`
+	Truncated bool           `json:"truncated"`
+}
+
+// listColumns lists the columns of the connection the form describes, for
+// the picker of masked columns. It resolves the connection exactly like
+// testConnection; failures answer like a failed test (ok: false).
+func (s *Server) listColumns(w http.ResponseWriter, r *http.Request) {
+	in, ok := decodeProbe(w, r)
+	if !ok {
+		return
+	}
+	if t := model.DBType(in.Type); t.Valid() && t.MaskMode() == "" {
+		writeJSON(w, http.StatusOK, columnsResponse{OK: true, Columns: []db.ColumnRef{}})
+		return
+	}
+	p, ok := s.resolveProbe(w, r, in)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), columnsTimeout)
+	defer cancel()
+	list, err := s.reg.ListColumns(ctx, p.c, in.Q, columnsLimit)
+	s.auditSavedSecret(r, p, "connection.columns_saved_entra_secret", "listed the columns of", err)
+	if err != nil {
+		testFailed(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, columnsResponse{OK: true, Supported: true, Columns: list.Columns, Truncated: list.Truncated})
 }
 
 // testFailed answers a connection test that failed. A validation error
