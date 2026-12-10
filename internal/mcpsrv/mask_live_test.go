@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -459,12 +460,21 @@ func TestLiveMaskOracle(t *testing.T) {
 		"INSERT INTO users VALUES (1, 'ana', '111.111.111-11')",
 		"INSERT INTO users VALUES (2, 'bia', '222.222.222-22')",
 	)
-	l.expectMasked(map[string][]string{"SELECT * FROM users": {"CPF"}, "SELECT name FROM users": nil})
+	// Reads run in a read-only transaction, and Oracle refuses one on a
+	// table whose definition is newer than its snapshot (ORA-01466, at a
+	// granularity of seconds).
+	time.Sleep(4 * time.Second)
+	l.expectMasked(map[string][]string{"SELECT * FROM users": {"CPF"}, "SELECT name FROM users": nil,
+		"SELECT u.* FROM users u FETCH FIRST 1 ROWS ONLY": {"CPF"}})
 	l.expectRefused("sql_query", map[string]string{
-		"SELECT JSON_OBJECT(*) FROM users":      "a * inside parentheses",
-		"SELECT doc FROM v_doc":                 "v_doc derives from masked",
-		`SELECT "CPF" FROM users`:               "cpf is masked",
-		"SELECT TO_NUMBER(name) FROM users":     "!ORA-",
-		"SELECT low_value FROM all_tab_columns": "all_tab_columns is not available",
+		"SELECT JSON_OBJECT(*) FROM users":                           "a * inside parentheses",
+		"SELECT JSON_OBJECT(u.*) FROM users u":                       "a * inside parentheses",
+		"SELECT CURSOR(SELECT * FROM users) FROM dual":               "a * inside parentheses",
+		"SELECT * FROM users MINUS SELECT * FROM users WHERE 1 = 0":  "MINUS with *",
+		"SELECT DBMS_XMLGEN.GETXML('SELECT * FROM users') FROM dual": "dbms_xmlgen is not available",
+		"SELECT doc FROM v_doc":                                      "v_doc derives from masked",
+		`SELECT "CPF" FROM users`:                                    "cpf is masked",
+		"SELECT TO_NUMBER(name) FROM users":                          "!ORA-",
+		"SELECT low_value FROM all_tab_columns":                      "all_tab_columns is not available",
 	})
 }
