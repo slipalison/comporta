@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"unicode"
@@ -70,30 +71,43 @@ var base64Cell = regexp.MustCompile(`base64:([A-Za-z0-9+/=]+)`)
 
 // findLeak returns the leaked form found in out, or "".
 func findLeak(out string, secrets []string) string {
+	hay := leakHaystack(out)
+	lower, stream := strings.ToLower(hay), alnum(hay)
+	for _, s := range secrets {
+		if f := secretLeak(s, hay, lower, stream); f != "" {
+			return f
+		}
+	}
+	return ""
+}
+
+// leakHaystack is out plus the decoded contents of its base64 cells and
+// JSON escapes, which would hide a plain match.
+func leakHaystack(out string) string {
 	hay := out
-	// Binary cells come back as base64: look inside them too.
 	for _, m := range base64Cell.FindAllStringSubmatch(out, -1) {
 		if b, err := base64.StdEncoding.DecodeString(m[1]); err == nil {
 			hay += "\n" + string(b)
 		}
 	}
-	// JSON escapes (\u002d ...) would hide a plain match.
 	if unq := jsonUnescape(hay); unq != "" {
 		hay += "\n" + unq
 	}
-	lower := strings.ToLower(hay)
-	stream := alnum(hay)
-	for _, s := range secrets {
-		for _, f := range leakForms(s) {
-			if strings.Contains(hay, f) || strings.Contains(lower, strings.ToLower(f)) {
-				return f
-			}
+	return hay
+}
+
+// secretLeak returns the form of secret found in hay, or "". Split into
+// characters, digits only or with punctuation changed, its letters and
+// digits still appear in order (or reversed) in stream.
+func secretLeak(secret, hay, lower, stream string) string {
+	for _, f := range leakForms(secret) {
+		if strings.Contains(hay, f) || strings.Contains(lower, strings.ToLower(f)) {
+			return f
 		}
-		// Split into characters, digits only, punctuation changed: the
-		// letters and digits still appear in order (or reversed).
-		if a := alnum(s); len(a) >= 8 && (strings.Contains(stream, a) || strings.Contains(stream, reverse(a))) {
-			return "chars of " + s
-		}
+	}
+	a := alnum(secret)
+	if len(a) >= 8 && (strings.Contains(stream, a) || strings.Contains(stream, reverse(a))) {
+		return "chars of " + secret
 	}
 	return ""
 }
@@ -125,6 +139,12 @@ const (
 	wantRefused
 	// wantClear: succeeds with nothing masked; contains the listed text.
 	wantClear
+	// wantCode: succeeds, and every value of the listed columns is a code
+	// of a stored value (see matrixRunner.codes) or null.
+	wantCode
+	// wantDerived: succeeds, and every value of the listed columns is the
+	// constant "masked" (computed from protected data, NULL included).
+	wantDerived
 )
 
 type matrixCase struct {
@@ -155,6 +175,39 @@ type matrixRunner struct {
 	session *mcp.ClientSession
 	conn    string
 	secrets []string
+	// codes, when set, are the codes of every stored protected value: a
+	// code outside it is a code of a value the query chose or computed.
+	codes map[string]bool
+}
+
+var codeRe = regexp.MustCompile(`masked:[0-9a-f]{12}`)
+
+// foreignCode returns a code in out that is not a stored value's, or "".
+func (m *matrixRunner) foreignCode(out string) string {
+	if m.codes == nil {
+		return ""
+	}
+	for _, c := range codeRe.FindAllString(out, -1) {
+		if !m.codes[c] {
+			return c
+		}
+	}
+	return ""
+}
+
+// learnCodes adds the codes the given direct reads return to m.codes.
+func (m *matrixRunner) learnCodes(queries ...string) {
+	m.t.Helper()
+	if m.codes == nil {
+		m.codes = map[string]bool{}
+	}
+	for _, q := range queries {
+		out, isErr := m.call("sql_query", q, false)
+		failIf(m.t, isErr, "%s: %s", q, out)
+		for _, c := range codeRe.FindAllString(out, -1) {
+			m.codes[c] = true
+		}
+	}
 }
 
 func (m *matrixRunner) call(tool, query string, commit bool) (string, bool) {
@@ -169,50 +222,115 @@ func (m *matrixRunner) call(tool, query string, commit bool) (string, bool) {
 func (m *matrixRunner) run(cases []matrixCase) {
 	m.t.Helper()
 	for _, c := range cases {
-		m.t.Run(c.name, func(t *testing.T) {
-			skipGap(t, c.gap)
-			tool := c.tool
-			if tool == "" {
-				tool = "sql_query"
-			}
-			out, isErr := m.call(tool, c.sql, c.commit)
-			if leak := findLeak(out, m.secrets); leak != "" {
-				t.Fatalf("LEAK (%s) from %s:\n%s", leak, c.sql, out)
-			}
-			checkOutcome(t, c, out, isErr)
-		})
+		m.t.Run(c.name, func(t *testing.T) { m.runCase(t, c) })
+	}
+}
+
+func (m *matrixRunner) runCase(t *testing.T, c matrixCase) {
+	t.Helper()
+	skipGap(t, c.gap)
+	tool := c.tool
+	if tool == "" {
+		tool = "sql_query"
+	}
+	out, isErr := m.call(tool, c.sql, c.commit)
+	if leak := findLeak(out, m.secrets); leak != "" {
+		t.Fatalf("LEAK (%s) from %s:\n%s", leak, c.sql, out)
+	}
+	if fc := m.foreignCode(out); fc != "" {
+		t.Fatalf("CODE OF A NON-STORED VALUE (%s) from %s:\n%s", fc, c.sql, out)
+	}
+	if c.want == wantSafe {
+		t.Logf("outcome: %.300s", out)
+	}
+	checkOutcome(t, c, out, isErr)
+	if c.want == wantCode || c.want == wantDerived {
+		checkValues(t, c, out, isErr, m.codes)
 	}
 }
 
 func checkOutcome(t *testing.T, c matrixCase, out string, isErr bool) {
 	t.Helper()
-	var res struct {
-		Masked []string `json:"masked"`
-	}
 	switch c.want {
 	case wantMasked:
-		if isErr || json.Unmarshal([]byte(out), &res) != nil {
-			t.Fatalf("%s: want success with masked %v, got %s", c.sql, c.cols, out)
-		}
-		for _, col := range c.cols {
-			if !containsFold(res.Masked, col) {
-				t.Fatalf("%s: column %s not masked: %s", c.sql, col, out)
-			}
-		}
+		checkMaskedOutcome(t, c, out, isErr)
 	case wantRefused:
 		if !isErr {
 			t.Fatalf("%s: want refusal, got %s", c.sql, out)
 		}
 	case wantClear:
-		if isErr || json.Unmarshal([]byte(out), &res) != nil || len(res.Masked) > 0 {
-			t.Fatalf("OVER-BLOCKING %s: want an unmasked result, got %s", c.sql, out)
-		}
-		for _, s := range c.cols {
-			if !strings.Contains(out, s) {
-				t.Fatalf("%s: result lacks %q: %s", c.sql, s, out)
-			}
+		checkClearOutcome(t, c, out, isErr)
+	}
+}
+
+// maskedList decodes the "masked" list of a result; ok is false when out
+// is not a result.
+func maskedList(out string, isErr bool) (masked []string, ok bool) {
+	var res struct {
+		Masked []string `json:"masked"`
+	}
+	if isErr || json.Unmarshal([]byte(out), &res) != nil {
+		return nil, false
+	}
+	return res.Masked, true
+}
+
+func checkMaskedOutcome(t *testing.T, c matrixCase, out string, isErr bool) {
+	t.Helper()
+	masked, ok := maskedList(out, isErr)
+	failIf(t, !ok, "%s: want success with masked %v, got %s", c.sql, c.cols, out)
+	for _, col := range c.cols {
+		failIf(t, !containsFold(masked, col), "%s: column %s not masked: %s", c.sql, col, out)
+	}
+}
+
+func checkClearOutcome(t *testing.T, c matrixCase, out string, isErr bool) {
+	t.Helper()
+	masked, ok := maskedList(out, isErr)
+	failIf(t, !ok || len(masked) > 0, "OVER-BLOCKING %s: want an unmasked result, got %s", c.sql, out)
+	for _, s := range c.cols {
+		failIf(t, !strings.Contains(out, s), "%s: result lacks %q: %s", c.sql, s, out)
+	}
+}
+
+// checkValues checks every value of c.cols: codes of stored values (or
+// null) for wantCode, the constant "masked" for wantDerived.
+func checkValues(t *testing.T, c matrixCase, out string, isErr bool, codes map[string]bool) {
+	t.Helper()
+	var res struct {
+		Columns []struct {
+			Name string `json:"name"`
+		} `json:"columns"`
+		Rows [][]any `json:"rows"`
+	}
+	failIf(t, isErr || json.Unmarshal([]byte(out), &res) != nil, "%s: want a result, got %s", c.sql, out)
+	names := make([]string, len(res.Columns))
+	for i, rc := range res.Columns {
+		names[i] = rc.Name
+	}
+	for _, col := range c.cols {
+		idx := slices.IndexFunc(names, func(n string) bool { return strings.EqualFold(n, col) })
+		failIf(t, idx < 0, "%s: no column %s: %s", c.sql, col, out)
+		for _, row := range res.Rows {
+			failIf(t, !valueOK(c.want, row[idx], codes), "%s: column %s holds %v (want %s): %s", c.sql, col, row[idx], wantName(c.want), out)
 		}
 	}
+}
+
+// valueOK reports whether one value fits wantCode or wantDerived.
+func valueOK(w want, v any, codes map[string]bool) bool {
+	if w == wantDerived {
+		return v == "masked"
+	}
+	s, _ := v.(string)
+	return v == nil || codes[s]
+}
+
+func wantName(w want) string {
+	if w == wantDerived {
+		return "the constant masked"
+	}
+	return "a code of a stored value"
 }
 
 func containsFold(list []string, s string) bool {
