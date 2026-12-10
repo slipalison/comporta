@@ -303,8 +303,31 @@ func (c *Catalog) checkDenied(st *Statement) error {
 	return c.checkDeniedWords(st)
 }
 
+// Objects whose settings become the defaults of future sessions (ALTER
+// DATABASE ... SET, ALTER ROLE ... SET, ALTER SYSTEM, ClickHouse users,
+// roles and settings profiles).
+var defaultsObjects = map[string]bool{"DATABASE": true, "ROLE": true, "USER": true, "SYSTEM": true, "LOGIN": true, "SETTINGS": true, "PROFILE": true}
+
+// defaultsChange returns the statement's leading words when it changes the
+// settings future sessions start with, or "".
+func defaultsChange(sc *guard.Scan) string {
+	v, obj := sc.Verb(), sc.Word(1)
+	if (v != verbAlter && v != "CREATE") || !defaultsObjects[obj] {
+		return ""
+	}
+	for _, w := range []string{"SET", "RESET", "SETTINGS", "SCOPED", "PROFILE"} {
+		if sc.HasSequence(w) {
+			return v + " " + obj
+		}
+	}
+	return ""
+}
+
 func (c *Catalog) checkSession(st *Statement) error {
 	sc := st.Scan
+	if what := defaultsChange(sc); what != "" {
+		return refuse("%s ... SET is not available on a connection with masked columns: it changes the settings new sessions start with, which can change how the server reads statements.", what)
+	}
 	v := sc.Verb()
 	if !sessionVerbs[v] && (v != verbAlter || sc.Word(1) != "SESSION") {
 		for _, fn := range sc.Calls() {

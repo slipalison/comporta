@@ -291,6 +291,13 @@ func TestCheckOriginAndWrites(t *testing.T) {
 		{model.Oracle, "ALTER SESSION SET CURRENT_SCHEMA = other", "ALTER SESSION is not available"},
 		{model.ClickHouse, "SET dialect = 'prql'", "SET is not available"},
 		{model.MySQL, "USE other", "USE is not available"},
+		{model.Postgres, "ALTER DATABASE app SET standard_conforming_strings = off", "ALTER DATABASE ... SET"},
+		{model.Postgres, "ALTER ROLE app RESET ALL", "ALTER ROLE ... SET"},
+		{model.Postgres, "ALTER SYSTEM SET standard_conforming_strings = off", "ALTER SYSTEM ... SET"},
+		{model.SQLServer, "ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 1", "ALTER DATABASE ... SET"},
+		{model.MySQL, "SET PERSIST sql_mode = 'ANSI_QUOTES'", "SET is not available"},
+		{model.ClickHouse, "ALTER USER app SETTINGS dialect = 'prql'", "ALTER USER ... SET"},
+		{model.ClickHouse, "CREATE SETTINGS PROFILE p SETTINGS dialect = 'prql' TO app", "CREATE SETTINGS ... SET"},
 		{model.Postgres, "UPDATE orders SET note = 'x'", ""},
 		// Regression: other sessions' statements, with the values they wrote.
 		{model.Postgres, "SELECT query FROM pg_stat_activity", "pg_stat_activity is not available"},
