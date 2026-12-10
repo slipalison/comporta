@@ -157,6 +157,7 @@ func (s *session) catalog(pol *mask.Policy) (*mask.Catalog, error) {
 	if cat != nil {
 		return cat, nil
 	}
+	pol = s.resolveSchemas(pol)
 	if s.dbType == model.Postgres {
 		inherited, err := pgInherited(s.ctx, s.conn, pol)
 		if err != nil {
@@ -176,6 +177,35 @@ func (s *session) catalog(pol *mask.Policy) (*mask.Catalog, error) {
 	}
 	storeCatalog(s.pool, fp, cat, gen)
 	return cat, nil
+}
+
+// Queries that count the tables (or views, synonyms) of a schema with a
+// name; both arguments are lower case.
+var schemaTableQueries = map[model.DBType]string{
+	model.Postgres: `SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE lower(n.nspname) = $1 AND lower(c.relname) = $2`,
+	model.SQLServer: `SELECT count(*) FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id
+		WHERE lower(s.name) = @p1 AND lower(o.name) = @p2`,
+	model.MySQL:      `SELECT count(*) FROM information_schema.tables WHERE lower(table_schema) = ? AND lower(table_name) = ?`,
+	model.ClickHouse: `SELECT toInt64(count()) FROM system.tables WHERE lower(database) = ? AND lower(name) = ?`,
+	model.Oracle:     `SELECT count(*) FROM all_objects WHERE lower(owner) = :1 AND lower(object_name) = :2`,
+}
+
+// resolveSchemas keeps a rule's schema only when the database has that
+// schema.table. A schema the engine does not report the same way (SQLite
+// calls every table's schema "main", SQL Server "dbo") would otherwise make
+// the rule match nothing and silently drop the protection; without it, the
+// rule matches the table in any schema. SQLite ignores schemas altogether.
+func (s *session) resolveSchemas(pol *mask.Policy) *mask.Policy {
+	q := schemaTableQueries[s.dbType]
+	if q == "" {
+		return pol.Unqualified(nil)
+	}
+	return pol.Unqualified(func(r mask.Rule) bool {
+		var n int64
+		err := s.conn.QueryRowContext(s.ctx, q, r.Schema, r.Table).Scan(&n)
+		return err != nil || n == 0
+	})
 }
 
 func catalogObjects(ctx context.Context, conn *sql.Conn, dbType model.DBType) ([]mask.Object, error) {

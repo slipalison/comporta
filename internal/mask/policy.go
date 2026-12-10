@@ -130,6 +130,23 @@ func (p *Policy) With(extra []Rule) *Policy {
 	return newPolicy(append(p.Rules(), extra...))
 }
 
+// Unqualified returns the policy with the schema dropped from the rules for
+// which drop is true (all of them when drop is nil): such a rule then
+// matches its table in any schema.
+func (p *Policy) Unqualified(drop func(Rule) bool) *Policy {
+	rules := p.Rules()
+	changed := false
+	for i, r := range rules {
+		if r.Schema != "" && (drop == nil || drop(r)) {
+			rules[i].Schema, changed = "", true
+		}
+	}
+	if !changed {
+		return p
+	}
+	return newPolicy(rules)
+}
+
 // Fingerprint identifies the policy, to key caches computed from it.
 func (p *Policy) Fingerprint() string {
 	var b strings.Builder

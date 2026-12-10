@@ -371,3 +371,17 @@ func TestDecide(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestPolicyUnqualified(t *testing.T) {
+	p := Compile([]model.Mask{{Object: "public.users", Field: "cpf"}, {Object: "app.orders", Field: "card"}})
+	u := p.Unqualified(func(r Rule) bool { return r.Table == "users" })
+	if !u.Match("dbo", "users", "cpf") || u.Match("dbo", "orders", "card") || !u.Match("app", "orders", "card") {
+		t.Errorf("unqualified: %v", u.Rules())
+	}
+	if all := p.Unqualified(nil); !all.Match("x", "orders", "card") {
+		t.Errorf("all: %v", all.Rules())
+	}
+	if p.Unqualified(func(Rule) bool { return false }) != p {
+		t.Error("nothing to drop keeps the policy")
+	}
+}

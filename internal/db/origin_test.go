@@ -245,3 +245,15 @@ func TestPgSafeErrors(t *testing.T) {
 		}
 	}
 }
+
+// Regression: a rule with a schema SQLite does not report ("public"; SQLite
+// calls it "main") silently matched nothing.
+func TestMaskSchemaFallback(t *testing.T) {
+	for _, object := range []string{"public.users", "main.users", `"Main"."USERS"`} {
+		e := newMaskEnv(t)
+		e.pol = mask.Compile([]model.Mask{{Object: object, Field: "cpf"}})
+		if got := e.masked("SELECT cpf FROM users"); !slices.Equal(got, []string{"cpf"}) {
+			t.Errorf("%s: masked %v", object, got)
+		}
+	}
+}
