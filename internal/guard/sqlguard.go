@@ -260,8 +260,10 @@ func isWordStart(dbType model.DBType, c byte) bool {
 	if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 0x80 {
 		return true
 	}
-	// @var, @@ROWCOUNT, #temp are identifiers in T-SQL
-	return dbType == model.SQLServer && (c == '@' || c == '#')
+	// @var, @@ROWCOUNT, #temp are identifiers in T-SQL; @var and
+	// @@sql_mode are variables in MySQL, never the name of an object
+	return dbType == model.SQLServer && (c == '@' || c == '#') || dbType == model.MySQL && c == '@'
+
 }
 
 func isWordChar(dbType model.DBType, c byte) bool {

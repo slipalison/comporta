@@ -80,6 +80,19 @@ func TestScanMySQLDoubleDash(t *testing.T) {
 	}
 }
 
+// A MySQL user or system variable is not the name of an object.
+func TestScanMySQLVariables(t *testing.T) {
+	set := map[string]bool{"v": true, "cpf": true, "sql_mode": true}
+	s := mustScan(t, model.MySQL, "SELECT @v := name, @@sql_mode FROM users")
+	if got := s.Match(set); len(got) != 0 {
+		t.Fatalf("variables matched as names: %v", got)
+	}
+	s = mustScan(t, model.MySQL, "SELECT @v := cpf FROM users")
+	if got := s.Match(set); !slices.Equal(got, []string{"cpf"}) {
+		t.Fatalf("got %v, want [cpf]", got)
+	}
+}
+
 func TestScanStars(t *testing.T) {
 	cases := []struct {
 		db  model.DBType
