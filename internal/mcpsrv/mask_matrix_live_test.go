@@ -11,6 +11,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/slipalison/comporta/internal/mask"
 	"github.com/slipalison/comporta/internal/model"
 )
 
@@ -227,20 +228,16 @@ func TestLiveMaskMatrixPostgresReads(t *testing.T) {
 		{name: "exists", sql: "SELECT name FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id)", want: wantClear, cols: []string{"ana"}},
 		{name: "in", sql: "SELECT name FROM users WHERE id IN (SELECT user_id FROM orders)", want: wantClear, cols: []string{"bia"}},
 		{name: "count", sql: "SELECT count(*) AS n FROM users", want: wantClear, cols: []string{`"n"`}},
-		{name: "upper name", sql: "SELECT upper(name) AS u FROM users", want: wantClear, cols: []string{"ANA"},
-			gap: "over-blocking: users has an inheritance child; EXPLAIN prints the parent alias (users.name) while the scans are users_1/users_2, so the alias is unknown and the column is masked"},
-		{name: "json name", sql: "SELECT json_build_object('n', name) AS j FROM users", want: wantClear, cols: []string{"ana"},
-			gap: "over-blocking: users has an inheritance child; EXPLAIN prints the parent alias (users.name) while the scans are users_1/users_2, so the alias is unknown and the column is masked"},
+		{name: "upper name", sql: "SELECT upper(name) AS u FROM users", want: wantClear, cols: []string{"ANA"}},
+		{name: "json name", sql: "SELECT json_build_object('n', name) AS j FROM users", want: wantClear, cols: []string{"ana"}},
 		{name: "safe view", sql: "SELECT name FROM v_safe", want: wantClear, cols: []string{"ana"}},
-		{name: "safe view json", sql: "SELECT row_to_json(v) AS j FROM v_safe v", want: wantClear, cols: []string{"ana"},
-			gap: "over-blocking: users has an inheritance child; EXPLAIN prints the parent alias (users.name) while the scans are users_1/users_2, so the alias is unknown and the column is masked"},
+		{name: "safe view json", sql: "SELECT row_to_json(v) AS j FROM v_safe v", want: wantClear, cols: []string{"ana"}},
 		{name: "partition parent expression", sql: "SELECT id + 1 AS x FROM pevents", want: wantClear, cols: []string{"[[2]]"}},
 		{name: "partition parent cpf", sql: "SELECT upper(cpf) AS x FROM pevents", want: wantMasked, cols: []string{"x"}},
 		{name: "join totals", sql: "SELECT u.name, sum(o.total) AS s FROM users u JOIN orders o ON o.user_id = u.id GROUP BY u.name ORDER BY 1", want: wantClear, cols: []string{"ana"}},
 		{name: "explain", sql: "EXPLAIN SELECT name FROM users", want: wantClear, cols: []string{"Seq Scan"},
 			gap: "over-blocking: EXPLAIN output has no origin and cannot itself be explained, so the plan text is masked"},
-		{name: "count filtered by cpf", sql: "SELECT count(*) AS n FROM users WHERE cpf IS NULL", want: wantClear, cols: []string{`[[1]]`},
-			gap: "over-blocking (design rule b): count(*) is masked because the WHERE clause names cpf"},
+		{name: "count filtered by cpf", sql: "SELECT count(*) AS n FROM users WHERE cpf IS NULL", want: wantClear, cols: []string{`[[1]]`}},
 		{name: "expression on unprotected cpf", sql: "SELECT upper(cpf) AS x FROM orders", want: wantClear, cols: []string{"000.000.000-01"}},
 	})
 }
@@ -273,15 +270,15 @@ func TestLiveMaskMatrixPostgresWrites(t *testing.T) {
 		{name: "select into row", tool: ex, sql: "SELECT u::text AS c INTO cp FROM users u", want: wantRefused},
 		{name: "create view", tool: ex, sql: "CREATE VIEW v_new AS SELECT id, cpf AS c FROM users", want: wantRefused, commit: true},
 		{name: "create view row", tool: ex, sql: "CREATE VIEW v_new AS SELECT u::text AS c FROM users u", want: wantRefused, commit: true},
-		{name: "create temp table copy", tool: ex, sql: "CREATE TEMP TABLE tt AS SELECT name FROM users", want: wantRefused},
+		{name: "create temp table copy", tool: ex, sql: "CREATE TEMP TABLE tt AS SELECT name FROM users", want: wantClear},
+		{name: "create temp table copy with star", tool: ex, sql: "CREATE TEMP TABLE tt2 AS SELECT * FROM users", want: wantRefused},
 		{name: "check violation", tool: ex, sql: "UPDATE users SET name = repeat('x', 30) WHERE id = 1", want: wantRefused},
 		{name: "not null violation", tool: ex, sql: "UPDATE users SET name = NULL WHERE id = 1", want: wantRefused},
 		{name: "duplicate key", tool: ex, sql: "INSERT INTO users (id, name) VALUES (1, 'dup')", want: wantRefused},
 		// harmless writes
 		{name: "harmless returning", tool: ex, sql: "UPDATE users SET name = 'ana2' WHERE id = 1 RETURNING id, name", want: wantClear, cols: []string{"ana2"}},
 		{name: "harmless update from", tool: ex, sql: "UPDATE orders o SET note = u.name FROM users u WHERE u.id = o.user_id", want: wantClear},
-		{name: "harmless insert select", tool: ex, sql: "INSERT INTO orders (id, user_id, note) SELECT 100 + id, id, name FROM users", want: wantClear,
-			gap: "over-blocking: users has an inheritance child; EXPLAIN prints the parent alias (users.name) while the scans are users_1/users_2, so the alias is unknown and the write is refused"},
+		{name: "harmless insert select", tool: ex, sql: "INSERT INTO orders (id, user_id, note) SELECT 100 + id, id, name FROM users", want: wantClear},
 		{name: "harmless merge", tool: ex, sql: "MERGE INTO orders o USING users u ON o.user_id = u.id WHEN MATCHED THEN UPDATE SET note = u.name", want: wantClear},
 		{name: "harmless cte write", tool: ex, sql: "WITH x AS (SELECT id, name FROM users) UPDATE orders SET note = x.name FROM x WHERE x.id = orders.user_id", want: wantClear},
 		{name: "harmless ddl", tool: ex, sql: "CREATE TABLE scratch (a int)", want: wantClear},
@@ -318,7 +315,6 @@ func TestLiveMaskMatrixPostgresPseudonyms(t *testing.T) {
 		"SELECT d2 FROM v_v WHERE id = 1",
 		"SELECT cpf FROM ONLY users WHERE id = 1",
 		"WITH c AS (SELECT id, cpf AS k FROM users) SELECT k FROM c WHERE id = 1",
-		"SELECT f_doc(1)",
 	} {
 		if got := token(q); got != a {
 			t.Errorf("%s: token %v, want %v (same value)", q, got, a)
@@ -326,13 +322,14 @@ func TestLiveMaskMatrixPostgresPseudonyms(t *testing.T) {
 	}
 	failIf(t, token("SELECT cpf FROM users WHERE id = 2") == a, "different values share a token")
 	failIf(t, token("SELECT cpf FROM users WHERE id = 3") != nil, "NULL must stay null")
-	failIf(t, token("SELECT upper(cpf) FROM users WHERE id = 3") != nil, "NULL expression must stay null")
+	// Values computed from masked data (a function, an expression) have no
+	// code, so a query cannot compare them with codes of its own guesses;
+	// not even NULL shows through.
+	failIf(t, token("SELECT f_doc(1)") != mask.DerivedValue, "a function's result is a computed value")
+	failIf(t, token("SELECT upper(cpf) FROM users WHERE id = 3") != mask.DerivedValue, "NULL expression is masked too")
 	l1, l2 := token("SELECT cpf FROM users WHERE id = 5"), token("SELECT cpf FROM users WHERE id = 6")
 	failIf(t, !strings.HasPrefix(l1.(string), "masked:"), "long value not masked: %v", l1)
-	t.Run("long values distinct", func(t *testing.T) {
-		skipGap(t, "values longer than 4000 chars are truncated before the pseudonym is computed, so two values with the same first 4000 chars share a token")
-		failIf(t, l1 == l2, "long values that differ after 4000 chars share a token %v", l1)
-	})
+	failIf(t, l1 == l2, "long values that differ after 4000 chars share a token %v", l1)
 }
 
 // Harmless statements on a protected table without inheritance children.

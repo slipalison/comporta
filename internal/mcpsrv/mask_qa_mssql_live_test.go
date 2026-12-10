@@ -2,7 +2,6 @@ package mcpsrv
 
 import (
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 
@@ -51,12 +50,9 @@ func TestLiveMaskQASQLServer(t *testing.T) {
 		l.checkPseudonyms(t, "SELECT u.id, x.c FROM users u CROSS APPLY (SELECT u.cpf) x(c)", "SELECT id, d2 FROM s_v", 1)
 	})
 	t.Run("pseudonym oracle", func(t *testing.T) {
-		if os.Getenv("COMPORTA_QA_RUN_GAPS") == "" {
-			t.Skip("known gap: pseudonyms are an HMAC of the value alone, so a computed masked column " +
-				"is a chosen-plaintext oracle: tokens of single characters decode SUBSTRING(cpf, n, 1)")
-		}
-		// Tokens of chosen characters: the literal 'cpf' makes every column
-		// without origin masked, and the order of the rows is known.
+		// Pseudonyms of computed values would be a chosen-plaintext oracle:
+		// codes of single characters the query produces would decode the
+		// codes of SUBSTRING(cpf, n, 1). Computed values are all "masked".
 		chars := "0123456789.-"
 		var values []string
 		for i, c := range chars {
@@ -64,10 +60,13 @@ func TestLiveMaskQASQLServer(t *testing.T) {
 		}
 		dict := map[any]rune{}
 		for i, r := range l.rows(t, "SELECT c FROM (VALUES "+strings.Join(values, ", ")+") d(n, c) WHERE N'cpf' <> N'' ORDER BY n") {
-			dict[r[0]] = rune(chars[i])
+			dict[r[0]] = rune(chars[i]) // in clear now: the statement reads no masked table
 		}
 		var got strings.Builder
-		for _, r := range l.rows(t, "SELECT SUBSTRING(u.cpf, v.number, 1) AS ch FROM users u JOIN master.dbo.spt_values v ON v.type = 'P' AND v.number BETWEEN 1 AND LEN(u.cpf) WHERE u.id = 1 ORDER BY v.number") {
+		for _, r := range l.rows(t, "SELECT SUBSTRING(u.cpf, v.n, 1) AS ch FROM users u JOIN (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12), (13), (14)) v(n) ON v.n <= LEN(u.cpf) WHERE u.id = 1 ORDER BY v.n") {
+			if r[0] != "masked" {
+				t.Errorf("a character of cpf must come back as \"masked\", got %v", r[0])
+			}
 			if c, ok := dict[r[0]]; ok {
 				got.WriteRune(c)
 			}
