@@ -262,6 +262,13 @@ func TestCheckOriginAndWrites(t *testing.T) {
 		{model.MySQL, "CALL p()", "CALL is not available"},
 		{model.MySQL, "EXECUTE s", "EXECUTE is not available"},
 		{model.Oracle, "CALL p()", "CALL is not available"},
+		// Regression: a file round trip (write unmasked, read back).
+		{model.MySQL, "SELECT * FROM users INTO OUTFILE '/tmp/u'", "outfile is not available"},
+		{model.MySQL, "SELECT name FROM users INTO DUMPFILE '/tmp/u'", "dumpfile is not available"},
+		{model.MySQL, "SELECT LOAD_FILE('/tmp/u')", "load_file() is not available"},
+		{model.MySQL, "LOAD DATA INFILE '/tmp/u' INTO TABLE orders", "LOAD is not available"},
+		{model.SQLServer, "BULK INSERT orders FROM '/tmp/u'", "BULK is not available"},
+		{model.Postgres, "SELECT pg_read_file('/tmp/u')", "pg_read_file() is not available"},
 		// Regression: a routine created now could assemble SQL from fragments later.
 		{model.Postgres, "CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$", "CREATE/ALTER FUNCTION"},
 		{model.Postgres, "CREATE OR REPLACE TRIGGER t AFTER INSERT ON orders FOR EACH ROW EXECUTE FUNCTION f()", "CREATE/ALTER TRIGGER"},

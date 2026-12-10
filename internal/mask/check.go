@@ -32,7 +32,9 @@ func list(names []string) string { return strings.Join(names, ", ") }
 // prefix.
 var deniedCalls = map[model.DBType][]string{
 	model.Postgres: {"query_to_xml*", "table_to_xml*", "cursor_to_xml*", "schema_to_xml*", "database_to_xml*",
-		"dblink*", "ts_stat", "ts_rewrite", "crosstab*", "connectby", "pg_mcv_list_items"},
+		"dblink*", "ts_stat", "ts_rewrite", "crosstab*", "connectby", "pg_mcv_list_items",
+		"pg_read_file", "pg_read_binary_file", "lo_import", "lo_export"},
+	model.MySQL:     {"load_file"},
 	model.Oracle:    {"xmlquery", "xmltable", "sys_xmlgen"},
 	model.SQLServer: {"openrowset", "openquery", "opendatasource"},
 	model.ClickHouse: {"remote", "remotesecure", "cluster", "clusterallreplicas", "url", "urlcluster", "file",
@@ -48,7 +50,14 @@ var deniedCalls = map[model.DBType][]string{
 var deniedVerbs = map[string]bool{
 	"EXEC": true, "EXECUTE": true, "CALL": true, "PREPARE": true, "DO": true, "BEGIN": true,
 	"DECLARE": true, "FETCH": true, "MOVE": true, "COPY": true, "HANDLER": true,
+	// Files: LOAD DATA and BULK INSERT read them; ATTACH (ClickHouse; the
+	// guard already refuses SQLite's) brings tables in from elsewhere.
+	"LOAD": true, "BULK": true, "ATTACH": true,
 }
+
+// Words that write a result to a server file, unmasked, on every engine
+// (SELECT ... INTO OUTFILE / DUMPFILE).
+var fileWords = []string{"outfile", "dumpfile"}
 
 // Objects with a body of code: created on a connection with masks, a
 // function could assemble its SQL from fragments at run time, and calling
@@ -224,7 +233,7 @@ func (c *Catalog) checkDenied(st *Statement) error {
 		}
 	}
 	for _, w := range st.Scan.Words() {
-		if lw := strings.ToLower(w); matchAny(deniedNames[c.DB], lw) {
+		if lw := strings.ToLower(w); matchAny(deniedNames[c.DB], lw) || matchAny(fileWords, lw) {
 			return refuse("%s is not available on a connection with masked columns: it runs SQL given as text or holds sample values of columns (statistics, histograms, index contents).", lw)
 		}
 	}
