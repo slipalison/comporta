@@ -200,3 +200,24 @@ func TestMaskCatalogSQLite(t *testing.T) {
 	failIf(t, !cat.ColumnMasked("main", "v_users", "doc") || !cat.ColumnMasked("main", "v_v", "d2"), "derived columns: %v", cat.Policy.Rules())
 	failIf(t, cat.ColumnMasked("main", "v_users", "name") || cat.ColumnMasked("main", "orders", "cpf"), "over-derived: %v", cat.Policy.Rules())
 }
+
+// A write can create objects that read masked columns under names the
+// cached catalog does not know (a ClickHouse Merge table, say): the next
+// call must read the catalog again.
+func TestMaskCatalogForgottenAfterWrites(t *testing.T) {
+	e := newMaskEnv(t)
+	fp := e.pol.Fingerprint()
+	_, _, err := e.run("SELECT name FROM users", false)
+	failIf(t, err != nil, "%v", err)
+	cat, _ := cachedCatalog(e.pool, fp)
+	failIf(t, cat == nil, "a read caches the catalog")
+	_, _, err = e.run("CREATE TABLE z (a int)", true)
+	failIf(t, err != nil, "%v", err)
+	cat, gen := cachedCatalog(e.pool, fp)
+	failIf(t, cat != nil, "a write forgets the catalog")
+	// A catalog read while a write ran is not kept.
+	forgetCatalog(e.pool)
+	storeCatalog(e.pool, fp, &mask.Catalog{}, gen)
+	cat, _ = cachedCatalog(e.pool, fp)
+	failIf(t, cat != nil, "a stale catalog must not be stored")
+}

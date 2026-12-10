@@ -86,24 +86,45 @@ type catalogEntry struct {
 	cat         *mask.Catalog
 }
 
-// catalogs caches one catalog per pool and policy.
+// catalogs caches one catalog per pool and policy. gen counts, per pool,
+// the writes that may have changed the catalog: a catalog read while one
+// ran is not stored.
 var catalogs = struct {
 	sync.Mutex
-	m map[*sql.DB]catalogEntry
-}{m: map[*sql.DB]catalogEntry{}}
+	m   map[*sql.DB]catalogEntry
+	gen map[*sql.DB]uint64
+}{m: map[*sql.DB]catalogEntry{}, gen: map[*sql.DB]uint64{}}
 
-func cachedCatalog(pool *sql.DB, fp string) *mask.Catalog {
+// cachedCatalog returns the cached catalog, or nil and the generation to
+// pass to storeCatalog.
+func cachedCatalog(pool *sql.DB, fp string) (*mask.Catalog, uint64) {
 	catalogs.Lock()
 	defer catalogs.Unlock()
 	if e, ok := catalogs.m[pool]; ok && e.fingerprint == fp && time.Now().Before(e.expires) {
-		return e.cat
+		return e.cat, 0
 	}
-	return nil
+	return nil, catalogs.gen[pool]
 }
 
-func storeCatalog(pool *sql.DB, fp string, cat *mask.Catalog) {
+// forgetCatalog drops what is cached about a pool's catalog after a write
+// or DDL: a table, view or proxy it created must be seen by the next call,
+// not a minute later.
+func forgetCatalog(pool *sql.DB) {
+	catalogs.Lock()
+	delete(catalogs.m, pool)
+	catalogs.gen[pool]++
+	catalogs.Unlock()
+	oidCaches.Lock()
+	delete(oidCaches.m, pool)
+	oidCaches.Unlock()
+}
+
+func storeCatalog(pool *sql.DB, fp string, cat *mask.Catalog, gen uint64) {
 	catalogs.Lock()
 	defer catalogs.Unlock()
+	if catalogs.gen[pool] != gen {
+		return
+	}
 	now := time.Now()
 	if len(catalogs.m) >= maxCachedCatalogs {
 		for k, e := range catalogs.m {
@@ -119,7 +140,7 @@ func storeCatalog(pool *sql.DB, fp string, cat *mask.Catalog) {
 // with what views, routines, synonyms and inherited tables derive from the
 // masked columns. It is cached per pool for a minute.
 func MaskCatalog(ctx context.Context, pool *sql.DB, dbType model.DBType, pol *mask.Policy) (*mask.Catalog, error) {
-	if cat := cachedCatalog(pool, pol.Fingerprint()); cat != nil {
+	if cat, _ := cachedCatalog(pool, pol.Fingerprint()); cat != nil {
 		return cat, nil
 	}
 	s, err := newSession(ctx, pool, dbType)
@@ -132,7 +153,8 @@ func MaskCatalog(ctx context.Context, pool *sql.DB, dbType model.DBType, pol *ma
 
 func (s *session) catalog(pol *mask.Policy) (*mask.Catalog, error) {
 	fp := pol.Fingerprint()
-	if cat := cachedCatalog(s.pool, fp); cat != nil {
+	cat, gen := cachedCatalog(s.pool, fp)
+	if cat != nil {
 		return cat, nil
 	}
 	if s.dbType == model.Postgres {
@@ -146,13 +168,13 @@ func (s *session) catalog(pol *mask.Policy) (*mask.Catalog, error) {
 	if err != nil {
 		return nil, err
 	}
-	cat := mask.BuildCatalog(s.dbType, pol, objs)
+	cat = mask.BuildCatalog(s.dbType, pol, objs)
 	if s.dbType.MaskMode() == model.MaskOrigin {
 		rules, failed := s.deriveViews(cat)
 		cat = cat.WithDerived(rules)
 		cat.Taint(failed...)
 	}
-	storeCatalog(s.pool, fp, cat)
+	storeCatalog(s.pool, fp, cat, gen)
 	return cat, nil
 }
 

@@ -81,17 +81,21 @@ func RunMaskedSQL(ctx context.Context, pool *sql.DB, dbType model.DBType, req Ma
 	if err := cat.Check(req.Analysis, st); err != nil {
 		return nil, nil, err
 	}
-	if !st.Touches() {
-		res, err := runOn(ctx, s.conn, dbType, req.SQLRequest)
-		return res, nil, err
-	}
-	pre, err := s.preflight(cat, st, req)
-	if err != nil {
-		return nil, nil, err
+	var pre []bool
+	if st.Touches() {
+		if pre, err = s.preflight(cat, st, req); err != nil {
+			return nil, nil, err
+		}
 	}
 	res, err := runOn(ctx, s.conn, dbType, req.SQLRequest)
-	if err != nil {
+	if req.Write {
+		forgetCatalog(pool) // even a dry run: MySQL commits DDL implicitly
+	}
+	switch {
+	case err != nil && st.Touches():
 		return nil, nil, hideError(err)
+	case err != nil || !st.Touches():
+		return res, nil, err
 	}
 	return res, maskedColumns(cat, pre, res), nil
 }

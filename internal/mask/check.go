@@ -50,6 +50,34 @@ var deniedVerbs = map[string]bool{
 	"DECLARE": true, "FETCH": true, "MOVE": true, "COPY": true, "HANDLER": true,
 }
 
+// Objects with a body of code: created on a connection with masks, a
+// function could assemble its SQL from fragments at run time, and calling
+// it later would read masked columns unseen.
+var routineObjects = map[string]bool{
+	"FUNCTION": true, "PROCEDURE": true, "PROC": true, "TRIGGER": true, "RULE": true, "EVENT": true,
+	"PACKAGE": true, "AGGREGATE": true, "LIBRARY": true, "JAVA": true, "TYPE": true,
+}
+
+// routineDDL returns the kind of routine a CREATE or ALTER statement makes,
+// or "". Only the first words are looked at (CREATE OR REPLACE, CREATE
+// DEFINER = x, CREATE OR ALTER, CREATE TEMP), so that a column named like
+// one further on does not count.
+func routineDDL(sc *guard.Scan) string {
+	if v := sc.Verb(); v != "CREATE" && v != "ALTER" && v != "REPLACE" {
+		return ""
+	}
+	words := sc.Words()
+	for _, w := range words[1:min(len(words), 8)] {
+		if routineObjects[w] {
+			return w
+		}
+		if w == "TABLE" || w == "VIEW" || w == "INDEX" || w == "SCHEMA" || w == "DATABASE" {
+			return ""
+		}
+	}
+	return ""
+}
+
 // Packages that run SQL given as text, and catalogs that hold sample values
 // of columns (statistics, histograms, full-text index words). A leading *
 // matches a suffix.
@@ -213,6 +241,9 @@ func (c *Catalog) checkDenied(st *Statement) error {
 // checkWrite keeps writes and DDL from copying masked values somewhere they
 // are no longer masked.
 func (c *Catalog) checkWrite(an guard.Analysis, st *Statement) error {
+	if obj := routineDDL(st.Scan); obj != "" {
+		return refuse("CREATE/ALTER %s is not allowed on a connection with masked columns: its body can build SQL at run time that reads masked columns where the gateway cannot see it.", obj)
+	}
 	if len(st.Mentions) > 0 {
 		return refuse("writes and DDL cannot name masked columns (%s, also in strings and comments): the value would be copied where it is no longer masked. Remove them from the command.", list(st.Mentions))
 	}

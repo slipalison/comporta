@@ -262,6 +262,14 @@ func TestCheckOriginAndWrites(t *testing.T) {
 		{model.MySQL, "CALL p()", "CALL is not available"},
 		{model.MySQL, "EXECUTE s", "EXECUTE is not available"},
 		{model.Oracle, "CALL p()", "CALL is not available"},
+		// Regression: a routine created now could assemble SQL from fragments later.
+		{model.Postgres, "CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$", "CREATE/ALTER FUNCTION"},
+		{model.Postgres, "CREATE OR REPLACE TRIGGER t AFTER INSERT ON orders FOR EACH ROW EXECUTE FUNCTION f()", "CREATE/ALTER TRIGGER"},
+		{model.Postgres, "CREATE RULE r AS ON INSERT TO orders DO ALSO NOTIFY x", "CREATE/ALTER RULE"},
+		{model.MySQL, "CREATE DEFINER = CURRENT_USER PROCEDURE p() SELECT 1", "CREATE/ALTER PROCEDURE"},
+		{model.SQLServer, "CREATE OR ALTER PROC p AS SELECT 1", "CREATE/ALTER PROC"},
+		{model.ClickHouse, "CREATE FUNCTION f AS (x) -> x + 1", "CREATE/ALTER FUNCTION"},
+		{model.Postgres, "CREATE TABLE t3 (id int, function text, type text)", ""},
 		// Writes.
 		{model.Postgres, "UPDATE users SET name = 'x' WHERE id = 1", ""},
 		{model.Postgres, "UPDATE users SET name = 'x' WHERE cpf = '1'", "cannot name masked columns (cpf"},
