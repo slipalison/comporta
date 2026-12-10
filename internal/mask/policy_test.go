@@ -342,13 +342,20 @@ func TestDecide(t *testing.T) {
 	if d.Masked[0] || d.Masked[1] || len(d.Explain) != 2 {
 		t.Fatalf("no origin, no mention: the plan decides: %+v", d)
 	}
+	// PostgreSQL: a mention leaves the decision to the plan; the other
+	// origin engines mask every column without origin.
 	d = decide("SELECT upper(name), count(*) FROM users WHERE cpf = $1", origins("upper", "count"))
-	if !d.Masked[0] || !d.Masked[1] {
-		t.Fatalf("a mention masks every column without origin: %+v", d)
+	if d.Masked[0] || d.Masked[1] || len(d.Explain) != 2 {
+		t.Fatalf("postgres mention: the plan decides: %+v", d)
+	}
+	lite := BuildCatalog(model.SQLite, usersPolicy(), nil)
+	_, sc0 := scanOf(t, model.SQLite, "SELECT upper(name), count(*) FROM users WHERE cpf = ?")
+	if d := lite.Decide(lite.Analyze(sc0), origins("upper", "count")); !d.Masked[0] || !d.Masked[1] {
+		t.Fatalf("sqlite mention masks every column without origin: %+v", d)
 	}
 	d = decide("SELECT 1 AS cpf, upper(doc) FROM v_users", origins("cpf", "upper"))
-	if !d.Masked[0] || !d.Masked[1] {
-		t.Fatalf("name and derived mention: %+v", d)
+	if !d.Masked[0] || d.Masked[1] || len(d.Explain) != 1 {
+		t.Fatalf("name masks; the derived mention goes to the plan: %+v", d)
 	}
 	d = decide("SELECT json_agg(t) FROM (SELECT * FROM users) t", origins("json_agg"))
 	if !d.Masked[0] {
@@ -359,7 +366,7 @@ func TestDecide(t *testing.T) {
 		t.Fatalf("nothing marked: %+v", d)
 	}
 	// SQLite: a compound statement's origins are not trusted.
-	lite := BuildCatalog(model.SQLite, usersPolicy(), nil)
+	lite = BuildCatalog(model.SQLite, usersPolicy(), nil)
 	_, sc := scanOf(t, model.SQLite, "SELECT name FROM users UNION SELECT name FROM users WHERE cpf > ''")
 	ld := lite.Decide(lite.Analyze(sc), []Origin{{Name: "name", Table: "users", Column: "name", Known: true}})
 	if !ld.Masked[0] {

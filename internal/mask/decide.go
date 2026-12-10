@@ -72,8 +72,13 @@ func (c *Catalog) originMasked(o Origin) bool {
 // expression may use it), when the statement builds whole rows over a
 // marked object, or when it reads an object the gateway cannot see through.
 // Otherwise count(*), upper(name) or to_char(created_at) stay readable.
+//
+// On PostgreSQL a mention alone does not mask: the plan shows each column's
+// expression, so count(*) ... WHERE cpf IS NULL stays readable while
+// upper(cpf) is masked (see PlanTaint).
 func (c *Catalog) unknownMasked(st *Statement, o Origin) bool {
-	return st.Fields[key(o.Name)] || len(st.Mentions) > 0 || st.RowRisk || st.CitesTainted
+	mention := len(st.Mentions) > 0 && c.DB != model.Postgres
+	return st.Fields[key(o.Name)] || mention || st.RowRisk || st.CitesTainted
 }
 
 // MaskedNames returns the names of the masked columns.

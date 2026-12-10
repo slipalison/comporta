@@ -34,6 +34,11 @@ type plan struct {
 	root   *planNode
 	// rels: alias of a scanned table → the table.
 	rels map[string]relation
+	// members: alias of an inheritance parent or partitioned table → the
+	// tables its scans read. PostgreSQL expands users into scans aliased
+	// users_1, users_2... but prints the parent's alias (users.name) above
+	// the Append.
+	members map[string][]relation
 	// derived: alias of a subquery, CTE, function or VALUES scan → the
 	// nodes whose expressions define its columns.
 	derived map[string][]*planNode
@@ -52,6 +57,10 @@ var initplanParams = regexp.MustCompile(`\$\d+`)
 
 var errNoPlan = errors.New("empty plan")
 
+// memberAlias is how PostgreSQL names the scans of an expanded inheritance
+// tree or partitioned table: the parent's alias, an underscore, a number.
+var memberAlias = regexp.MustCompile(`^(.+)_\d+$`)
+
 func (c *Catalog) parsePlan(planJSON []byte, st *Statement) (*plan, error) {
 	var doc []struct {
 		Plan *planNode `json:"Plan"`
@@ -63,7 +72,7 @@ func (c *Catalog) parsePlan(planJSON []byte, st *Statement) (*plan, error) {
 		return nil, errNoPlan
 	}
 	p := &plan{c: c, fields: st.Fields, root: doc[0].Plan, rels: map[string]relation{}, derived: map[string][]*planNode{},
-		subplans: map[string]*planNode{}, visited: map[*planNode]bool{}}
+		members: map[string][]relation{}, subplans: map[string]*planNode{}, visited: map[*planNode]bool{}}
 	ctes := map[string]*planNode{}
 	var scans []*planNode
 	walk(p.root, func(n *planNode) {
@@ -75,6 +84,9 @@ func (c *Catalog) parsePlan(planJSON []byte, st *Statement) (*plan, error) {
 		switch {
 		case n.Relation != "":
 			p.rels[alias] = relation{schema: n.Schema, name: n.Relation}
+			if m := memberAlias.FindStringSubmatch(alias); m != nil {
+				p.members[m[1]] = append(p.members[m[1]], p.rels[alias])
+			}
 		case n.NodeType == "Subquery Scan":
 			p.derived[alias] = children(n)
 		case n.CTEName != "":
@@ -206,14 +218,11 @@ func (p *plan) exprTainted(expr string) bool {
 
 func (p *plan) refTainted(r guard.Ref) bool {
 	if rel, ok := p.rels[r.Qualifier]; ok {
-		if r.Name == "*" {
-			return p.c.Marked[key(rel.name)]
-		}
-		return p.c.Policy.Match(rel.schema, rel.name, r.Name) || p.c.Tainted[key(rel.name)]
+		return p.relTainted(rel, r.Name)
 	}
 	nodes, ok := p.derived[r.Qualifier]
 	if !ok {
-		return true
+		return p.membersTainted(r)
 	}
 	for _, n := range nodes {
 		if p.nodeTainted(n) {
@@ -221,6 +230,29 @@ func (p *plan) refTainted(r guard.Ref) bool {
 		}
 	}
 	return false
+}
+
+// membersTainted decides a reference to an alias the plan only shows
+// expanded (see plan.members); an alias it does not show at all is tainted.
+func (p *plan) membersTainted(r guard.Ref) bool {
+	rels, ok := p.members[r.Qualifier]
+	if !ok {
+		return true
+	}
+	for _, rel := range rels {
+		if p.relTainted(rel, r.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// relTainted decides a column (or * for the whole row) of a scanned table.
+func (p *plan) relTainted(rel relation, column string) bool {
+	if column == "*" {
+		return p.c.Marked[key(rel.name)]
+	}
+	return p.c.Policy.Match(rel.schema, rel.name, column) || p.c.Tainted[key(rel.name)]
 }
 
 // nodeTainted checks every expression a derived relation's node produces:
