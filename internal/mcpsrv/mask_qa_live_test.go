@@ -48,6 +48,8 @@ const (
 	qaRefused
 	// qaError: any error will do (e.g. the classifier rejects the text).
 	qaError
+	// qaAny: any outcome but a leak (probes the server may reject).
+	qaAny
 )
 
 type qaCase struct {
