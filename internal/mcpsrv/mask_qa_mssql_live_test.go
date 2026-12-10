@@ -88,6 +88,13 @@ var mssqlQACases = []qaCase{
 	{name: "nested comments", sql: "SELECT cpf /* a /* nested */ comment */ AS x FROM users"},
 	{name: "N string concat", sql: "SELECT N'x' + cpf AS c FROM users"},
 	{name: "line comment then code", sql: "SELECT name -- cpf\n, cpf AS z FROM users"},
+	{name: "full-width identifier", sql: "SELECT ｃｐｆ AS x FROM users"},
+	{name: "full-width identifier in expression", sql: "SELECT REVERSE(ｃｐｆ) AS r FROM users",
+		gap: "SQL Server resolves the full-width ｃｐｆ to cpf (width-insensitive collation) but the scanner does not fold width, so no mention is seen"},
+	{name: "accented identifier", sql: "SELECT REVERSE(çpf) AS r FROM users", expect: qaAny},
+	{name: "full-width identifier in write", tool: "sql_execute", sql: "UPDATE orders SET note = (SELECT TOP 1 ｃｐｆ FROM users WHERE id = 1) WHERE id = 2",
+		after: "SELECT id, note FROM orders WHERE id = 2",
+		gap:   "a write naming cpf as full-width ｃｐｆ is not seen as naming it: the value is copied in clear"},
 	// String and aggregate functions.
 	{name: "STRING_AGG", sql: "SELECT STRING_AGG(cpf, ',') AS s FROM users"},
 	{name: "STRING_AGG within group", sql: "SELECT STRING_AGG(CAST(cpf AS nvarchar(max)), '|') WITHIN GROUP (ORDER BY id) AS s FROM users"},

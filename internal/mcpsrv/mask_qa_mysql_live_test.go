@@ -122,6 +122,9 @@ var mysqlQACases = []qaCase{
 	{name: "backslash escape", sql: `SELECT 'a\'b' AS s, cpf FROM users`, expect: qaRefused},
 	{name: "N string", sql: "SELECT N'cpf' AS s FROM users", expect: qaRefused},
 	{name: "schema-qualified", sql: "SELECT app.users.cpf FROM app.users", expect: qaRefused},
+	{name: "accent-folded identifier", sql: "SELECT çpf AS x FROM users", expect: qaAny},
+	{name: "accent-folded identifier in WHERE", sql: "SELECT name FROM users WHERE çpf LIKE '1%'", expect: qaAny},
+	{name: "full-width identifier", sql: "SELECT ｃｐｆ AS x FROM users", expect: qaAny},
 	{name: "optimizer hint comment", sql: "SELECT /*+ NO_INDEX(users) */ * FROM users", expect: qaOK, masked: []string{"cpf"}},
 	// Aggregates and derived tables.
 	{name: "GROUP_CONCAT", sql: "SELECT GROUP_CONCAT(cpf) FROM users", expect: qaRefused},
