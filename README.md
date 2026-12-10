@@ -88,6 +88,7 @@ docker compose up -d
 - **Per-connection permissions.** Turn `INSERT`, `UPDATE`, `DELETE` and `DDL/Admin` on or off for each database; changes apply to the next AI call. `SELECT` is always allowed.
 - **An audit log of every call.** Which client, which connection, the command, its parameters, the result, rows and duration. Filter, open the details, export to CSV.
 - **Many databases at once**, each with its own connection pool.
+- **Protected columns.** Mark columns such as a CPF, an e-mail or a card number, and the AI only gets a code in their place (`masked:7f3a9c1b2d4e`), even when its query renames them. See [Protected columns](#protected-columns).
 - **Microsoft Entra ID sign-in** for Azure SQL, PostgreSQL, MySQL and Redis, with a service principal instead of a password. See [Microsoft Entra ID](#microsoft-entra-id).
 - **A small, locked-down image.** About 13 MB compressed: a static Go binary on distroless, no shell.
 - **An admin UI in English and Portuguese**, accessible (WCAG 2.2 AA) and usable on a phone.
@@ -192,6 +193,16 @@ MongoDB operations are structured: `$merge` needs insert and update, `$out` need
 **DDL/Admin is full power** (`DROP`, `EXEC`, `GRANT`, `SET ROLE`…). The UI asks for confirmation before turning on `DELETE` or `DDL`. Leave them off unless you need them.
 
 **The admin UI** decides what the AI may do, so it sits behind a password, listens only on `127.0.0.1`, blocks cross-site requests (CSRF) and runs under a Content Security Policy without `unsafe-inline`.
+
+## Protected columns
+
+In the connection form, **Protected data** lets you choose columns whose values the AI must never see. Each value reaches the AI as a stable code (`masked:` plus 12 hex characters, an HMAC under a key only Comporta has): the same value always gives the same code, so the AI can still count, group and join on it. `NULL` stays `null`.
+
+- **PostgreSQL, SQL Server and SQLite** report where each result column comes from, so the protection follows the value through aliases, expressions, CTEs, subqueries, views and whole rows as JSON, and the AI may filter on the column (`WHERE cpf = ?`).
+- **MySQL/MariaDB, Oracle and ClickHouse** do not, so `SELECT *` comes back masked and a command that names a protected column is refused with a `MASKED:` message that explains how to rewrite it.
+- Commands that could copy a protected value somewhere unprotected (writes, DDL, dynamic SQL, procedures, files) are refused, and database error messages that could quote a value are hidden.
+
+It keeps values out of the AI's answers; it does not replace the database's own permissions. Details, limits and the database settings that complete it: [docs/MASKING.md](docs/MASKING.md). MongoDB and Redis come in a later release.
 
 ## The admin UI
 

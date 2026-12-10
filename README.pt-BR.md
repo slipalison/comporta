@@ -88,6 +88,7 @@ docker compose up -d
 - **Permissões por conexão.** `INSERT`, `UPDATE`, `DELETE` e `DDL/Admin` ligam e desligam em cada banco, e valem na próxima chamada da IA. `SELECT` está sempre liberado.
 - **Auditoria de toda chamada.** Qual cliente, qual conexão, o comando, os parâmetros, o resultado, as linhas e a duração. Filtros, detalhe e exportação em CSV.
 - **Vários bancos ao mesmo tempo**, cada um com o seu pool de conexões.
+- **Colunas protegidas.** Marque colunas como CPF, e-mail ou número de cartão, e a IA só recebe um código no lugar delas (`masked:7f3a9c1b2d4e`), mesmo quando a consulta muda o nome da coluna. Veja [Colunas protegidas](#colunas-protegidas).
 - **Login com Microsoft Entra ID** para Azure SQL, PostgreSQL, MySQL e Redis, com um service principal no lugar da senha. Veja [Microsoft Entra ID](#microsoft-entra-id).
 - **Imagem pequena e fechada.** Uns 13 MB comprimida: binário Go estático em distroless, sem shell.
 - **Interface em inglês e português**, acessível (WCAG 2.2 AA) e boa de usar no celular.
@@ -192,6 +193,16 @@ No MongoDB as operações são estruturadas: `$merge` exige insert e update, `$o
 **DDL/Admin é poder total** (`DROP`, `EXEC`, `GRANT`, `SET ROLE`…). A interface pede confirmação antes de ligar `DELETE` ou `DDL`. Deixe desligado se não precisar.
 
 **A interface** decide o que a IA pode fazer, então fica atrás de senha, só escuta em `127.0.0.1`, bloqueia requisições de outros sites (CSRF) e roda com uma Content Security Policy sem `unsafe-inline`.
+
+## Colunas protegidas
+
+No formulário da conexão, **Dados protegidos** escolhe as colunas cujo valor a IA nunca pode ver. Cada valor chega à IA como um código estável (`masked:` mais 12 caracteres hexadecimais, um HMAC com uma chave que só o Comporta tem): o mesmo valor dá sempre o mesmo código, então a IA ainda consegue contar, agrupar e cruzar por ele. `NULL` continua `null`.
+
+- **PostgreSQL, SQL Server e SQLite** informam de onde vem cada coluna do resultado, então a proteção acompanha o valor em apelidos, expressões, CTEs, subconsultas, views e linhas inteiras em JSON, e a IA pode filtrar pela coluna (`WHERE cpf = ?`).
+- **MySQL/MariaDB, Oracle e ClickHouse** não informam, então `SELECT *` volta mascarado e um comando que cita uma coluna protegida é recusado com uma mensagem `MASKED:` que explica como reescrever.
+- Comandos que poderiam copiar um valor protegido para um lugar sem proteção (escritas, DDL, SQL dinâmico, procedures, arquivos) são recusados, e mensagens de erro do banco que poderiam citar um valor são escondidas.
+
+Isso mantém os valores fora das respostas da IA; não substitui as permissões do próprio banco. Detalhes, limites e as configurações do banco que completam a proteção: [docs/MASKING.md](docs/MASKING.md) (em inglês). MongoDB e Redis ficam para uma próxima versão.
 
 ## A interface
 
