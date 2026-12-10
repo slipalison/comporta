@@ -18,10 +18,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/slipalison/comporta/internal/db"
+	"github.com/slipalison/comporta/internal/mask"
 	"github.com/slipalison/comporta/internal/model"
 	"github.com/slipalison/comporta/internal/store"
 )
@@ -240,8 +239,6 @@ const (
 	// maxMasks is how many columns one connection may mask: the list goes
 	// to the AI in list_connections and is checked on every statement.
 	maxMasks = 200
-	// maxMaskName bounds the object and the field of a mask, in characters.
-	maxMaskName = 200
 )
 
 // fieldError is a validation error the UI shows next to one form field.
@@ -462,8 +459,11 @@ func cleanMasks(in []model.Mask, t model.DBType) ([]model.Mask, error) {
 	seen := map[string]bool{}
 	for i, m := range in {
 		m = model.Mask{Object: strings.TrimSpace(m.Object), Field: strings.TrimSpace(m.Field)}
-		if !validMaskName(m.Object) || !validMaskName(m.Field) || (t.IsSQL() && strings.Count(m.Object, ".") > 1) {
-			return nil, errMaskInvalid(i)
+		// The engine's own parser decides: a mask it would drop (an empty
+		// name once unquoted, a trailing dot) must not be saved and shown
+		// as protected while nothing is masked.
+		if err := mask.ValidRule(t, m); err != nil {
+			return nil, errMaskInvalid(i, err)
 		}
 		key := maskKey(m)
 		if seen[key] {
@@ -478,19 +478,10 @@ func cleanMasks(in []model.Mask, t model.DBType) ([]model.Mask, error) {
 	return out, nil
 }
 
-// validMaskName accepts a non-empty name of up to maxMaskName characters
-// without control characters (which would hide what is masked in the UI
-// and in the audit log).
-func validMaskName(s string) bool {
-	if s == "" || utf8.RuneCountInString(s) > maxMaskName {
-		return false
-	}
-	return strings.IndexFunc(s, unicode.IsControl) < 0
-}
-
 // maskKey identifies a mask regardless of case: names compare
-// case-insensitively (see model.Mask).
-func maskKey(m model.Mask) string { return strings.ToLower(maskLabel(m)) }
+// case-insensitively (see model.Mask). The NUL separator keeps "a.b"+"c"
+// apart from "a"+"b.c".
+func maskKey(m model.Mask) string { return strings.ToLower(m.Object + "\x00" + m.Field) }
 
 // maskLabel is a mask as people read it: object.field.
 func maskLabel(m model.Mask) string { return m.Object + "." + m.Field }
@@ -506,11 +497,12 @@ func errMaskTooMany() error {
 		Params: map[string]string{"max": strconv.Itoa(maxMasks)}}
 }
 
-// errMaskInvalid points at the entry by its 0-based position in the list.
-func errMaskInvalid(index int) error {
+// errMaskInvalid points at the entry by its 0-based position in the list;
+// the English message also says why (see mask.ValidRule).
+func errMaskInvalid(index int, why error) error {
 	return &fieldError{Field: fieldMasks, Code: "mask_invalid",
-		Msg: fmt.Sprintf("masked column %d is invalid: give the table (or schema.table) and the column, up to %d characters each, without control characters",
-			index+1, maxMaskName),
+		Msg: fmt.Sprintf("masked column %d is invalid (%v): give the table (or schema.table) and the column, up to %d characters each",
+			index+1, why, mask.MaxNameChars),
 		Params: map[string]string{"index": strconv.Itoa(index)}}
 }
 
@@ -525,8 +517,9 @@ func decodeInput(w http.ResponseWriter, r *http.Request) (connInput, error) {
 	return in, err
 }
 
-// maxBody bounds a request body; enough for maxMasks masks of full length.
-const maxBody = 1 << 18
+// maxBody bounds a request body: maxMasks masks with both names at full
+// length in four-byte characters (about 320 KiB of JSON), plus the rest.
+const maxBody = 512 << 10
 
 func pathID(r *http.Request) (int64, error) {
 	return strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -708,15 +701,16 @@ func maskChanges(before, after []model.Mask) string {
 	return "masks: " + strings.Join(parts, "; ")
 }
 
-// masksMissing returns the masks of from that are not in other.
+// masksMissing returns the masks of from that are not in other, compared
+// exactly: a change of case only is still a change the audit log shows.
 func masksMissing(from, other []model.Mask) []model.Mask {
-	have := make(map[string]bool, len(other))
+	have := make(map[model.Mask]bool, len(other))
 	for _, m := range other {
-		have[maskKey(m)] = true
+		have[m] = true
 	}
 	var out []model.Mask
 	for _, m := range from {
-		if !have[maskKey(m)] {
+		if !have[m] {
 			out = append(out, m)
 		}
 	}
