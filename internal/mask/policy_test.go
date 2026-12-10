@@ -121,7 +121,8 @@ func TestBuildCatalogStrict(t *testing.T) {
 	if r := check(t, ch, "SELECT tuple(*) FROM m_users"); r == "" {
 		t.Error("tuple(*) over a Merge table must be refused")
 	}
-	if !ch.ColumnMasked("db", "anything", "cpf") || ch.ColumnMasked("db", "users", "name") {
+	if !ch.ColumnMasked("db", "users", "cpf") || ch.ColumnMasked("db", "users", "name") ||
+		!ch.ColumnMasked("db", "dist", "cpf") || ch.ColumnMasked("db", "orders", "cpf") {
 		t.Error("strict describe masks by name")
 	}
 }
@@ -367,7 +368,14 @@ func TestDecide(t *testing.T) {
 	if got := MaskedNames([]string{"a", "b"}, []bool{false, true}); len(got) != 1 || got[0] != "b" {
 		t.Fatal(got)
 	}
-	if got := strictCatalog(model.MySQL).ByName([]string{"CPF", "name"}); !got[0] || got[1] {
+	sc2 := strictCatalog(model.MySQL)
+	_, sc = scanOf(t, model.MySQL, "SELECT * FROM users")
+	if got := ByName(sc2.Analyze(sc), []string{"CPF", "name"}); !got[0] || got[1] {
+		t.Fatal(got)
+	}
+	// Regression: orders.cpf is not protected because users.cpf is.
+	_, sc = scanOf(t, model.MySQL, "SELECT * FROM orders")
+	if got := ByName(sc2.Analyze(sc), []string{"cpf"}); got[0] {
 		t.Fatal(got)
 	}
 }

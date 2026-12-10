@@ -121,7 +121,10 @@ func TestMaskedSQLiteReads(t *testing.T) {
 		{"SELECT group_concat(cpf) AS g FROM users", []string{"g"}},
 		{"SELECT o.cpf FROM orders o", nil},
 		{"SELECT * FROM v_safe", nil},
-		{"SELECT 1 AS cpf", []string{"cpf"}},
+		{"SELECT 1 AS cpf FROM users", []string{"cpf"}},
+		// Reads nothing protected: a literal named cpf is not a cpf.
+		{"SELECT 1 AS cpf", nil},
+		{"SELECT upper(cpf) AS x FROM orders", nil},
 		{"SELECT upper(name) AS u /* cpf */ FROM users", []string{"u"}},
 		{"SELECT u.name, o.total FROM users u JOIN orders o ON o.user_id = u.id", nil},
 		{"SELECT u.cpf, o.cpf FROM users u JOIN orders o ON o.user_id = u.id", []string{"cpf"}},

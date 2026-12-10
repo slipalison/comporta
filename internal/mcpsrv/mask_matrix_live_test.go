@@ -241,8 +241,7 @@ func TestLiveMaskMatrixPostgresReads(t *testing.T) {
 			gap: "over-blocking: EXPLAIN output has no origin and cannot itself be explained, so the plan text is masked"},
 		{name: "count filtered by cpf", sql: "SELECT count(*) AS n FROM users WHERE cpf IS NULL", want: wantClear, cols: []string{`[[1]]`},
 			gap: "over-blocking (design rule b): count(*) is masked because the WHERE clause names cpf"},
-		{name: "expression on unprotected cpf", sql: "SELECT upper(cpf) AS x FROM orders", want: wantClear, cols: []string{"000.000.000-01"},
-			gap: "over-blocking: an expression over orders.cpf (not protected) is masked because the name matches users.cpf"},
+		{name: "expression on unprotected cpf", sql: "SELECT upper(cpf) AS x FROM orders", want: wantClear, cols: []string{"000.000.000-01"}},
 	})
 }
 
@@ -286,8 +285,7 @@ func TestLiveMaskMatrixPostgresWrites(t *testing.T) {
 		{name: "harmless merge", tool: ex, sql: "MERGE INTO orders o USING users u ON o.user_id = u.id WHEN MATCHED THEN UPDATE SET note = u.name", want: wantClear},
 		{name: "harmless cte write", tool: ex, sql: "WITH x AS (SELECT id, name FROM users) UPDATE orders SET note = x.name FROM x WHERE x.id = orders.user_id", want: wantClear},
 		{name: "harmless ddl", tool: ex, sql: "CREATE TABLE scratch (a int)", want: wantClear},
-		{name: "unrelated cpf write", tool: ex, sql: "UPDATE orders SET cpf = '1' WHERE id = 1", want: wantClear,
-			gap: "over-blocking: a write naming orders.cpf (not protected) is refused because the name matches users.cpf"},
+		{name: "unrelated cpf write", tool: ex, sql: "UPDATE orders SET cpf = '1' WHERE id = 1", want: wantClear},
 	})
 	// A view created through the gateway over an unprotected table is readable.
 	out, isErr := m.call(ex, "CREATE VIEW v_ok AS SELECT id, total FROM orders", true)

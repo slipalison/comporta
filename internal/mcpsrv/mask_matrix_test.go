@@ -364,8 +364,7 @@ func TestMaskMatrixSQLiteReads(t *testing.T) {
 		{name: "safe view", sql: "SELECT name FROM v_safe", want: wantClear, cols: []string{"ana"}},
 		{name: "count filtered by cpf", sql: "SELECT count(*) AS n FROM users WHERE cpf IS NULL", want: wantClear, cols: []string{`[[1]]`},
 			gap: "over-blocking (design rule b): count(*) is masked because the WHERE clause names cpf"},
-		{name: "expression on unprotected cpf", sql: "SELECT upper(cpf) AS x FROM orders", want: wantClear, cols: []string{"000.000.000-01"},
-			gap: "over-blocking: an expression over orders.cpf (not protected) is masked because the name matches users.cpf"},
+		{name: "expression on unprotected cpf", sql: "SELECT upper(cpf) AS x FROM orders", want: wantClear, cols: []string{"000.000.000-01"}},
 		{name: "orders total", sql: "SELECT sum(total) AS s FROM orders", want: wantClear, cols: []string{"30"}},
 	})
 }
@@ -396,10 +395,8 @@ func TestMaskMatrixSQLiteWrites(t *testing.T) {
 		{name: "harmless insert select", tool: "sql_execute", sql: "INSERT INTO orders (id, user_id, note) SELECT 100 + id, id, name FROM users", want: wantClear},
 		{name: "harmless update from", tool: "sql_execute", sql: "UPDATE orders SET note = u.name FROM users u WHERE u.id = orders.user_id", want: wantClear},
 		{name: "harmless ddl", tool: "sql_execute", sql: "CREATE TABLE scratch (a INTEGER)", want: wantClear},
-		{name: "unrelated cpf write", tool: "sql_execute", sql: "UPDATE orders SET cpf = '1' WHERE id = 1", want: wantClear,
-			gap: "over-blocking: a write naming orders.cpf (not protected) is refused because the name matches users.cpf"},
-		{name: "unrelated cpf ddl", tool: "sql_execute", sql: "CREATE TABLE leads (id INTEGER, cpf TEXT)", want: wantClear,
-			gap: "over-blocking: DDL for a new table with a column called cpf is refused"},
+		{name: "unrelated cpf write", tool: "sql_execute", sql: "UPDATE orders SET cpf = '1' WHERE id = 1", want: wantClear},
+		{name: "unrelated cpf ddl", tool: "sql_execute", sql: "CREATE TABLE leads (id INTEGER, cpf TEXT)", want: wantClear},
 	})
 	// A view created through the gateway over a harmless table can be read.
 	out, isErr := m.call("sql_execute", "CREATE VIEW v_ok AS SELECT id, total FROM orders", true)

@@ -50,6 +50,12 @@ type Catalog struct {
 	// must not make every "name" suspicious.
 	fields  map[string]bool
 	derived map[string]map[string]bool
+	// objFields holds, per marked object, the masked column names its data
+	// can carry: a table's masked columns, and for a view, routine, synonym
+	// or proxy those of the objects it reads. A statement's mention of a
+	// masked name only counts when it reads an object that carries it, so
+	// that orders.cpf is not protected because users.cpf is.
+	objFields map[string]map[string]bool
 }
 
 // BuildCatalog works out the closure of marked and tainted objects.
@@ -70,6 +76,7 @@ func BuildCatalog(dbType model.DBType, pol *Policy, objs []Object) *Catalog {
 	c.fixedPoint(objs, func(i int) bool {
 		return scans[i] == nil || len(scans[i].Match(c.Marked)) > 0 || c.proxiesField(objs[i], scans[i])
 	}, c.Marked)
+	c.objectFields(objs, scans)
 	c.fixedPoint(objs, func(i int) bool {
 		return c.Marked[key(objs[i].Name)] && c.taints(objs[i], scans[i])
 	}, c.Tainted)
@@ -97,6 +104,65 @@ func (c *Catalog) fixedPoint(objs []Object, in func(i int) bool, set map[string]
 	}
 }
 
+// objectFields works out objFields: a policy table carries its rules'
+// fields; any other marked object those of the marked objects its
+// definition cites, every masked name when its definition is unknown, and
+// for a by-name proxy the masked names in its column list.
+func (c *Catalog) objectFields(objs []Object, scans []*guard.Scan) {
+	c.objFields = map[string]map[string]bool{}
+	for _, r := range c.Policy.Rules() {
+		c.addFields(r.Table, map[string]bool{r.Field: true})
+	}
+	for changed := true; changed; {
+		changed = false
+		for i, o := range objs {
+			if k := key(o.Name); c.Marked[k] {
+				changed = c.addFields(k, c.definitionFields(o, scans[i])) || changed
+			}
+		}
+	}
+}
+
+func (c *Catalog) definitionFields(o Object, sc *guard.Scan) map[string]bool {
+	if sc == nil {
+		return c.fields
+	}
+	out := c.fieldsOf(sc.Match(c.Marked))
+	if o.Kind == KindTable {
+		for _, f := range sc.Match(c.fields) {
+			out[f] = true
+		}
+	}
+	return out
+}
+
+// fieldsOf is the union of the objects' fields.
+func (c *Catalog) fieldsOf(objects []string) map[string]bool {
+	out := map[string]bool{}
+	for _, o := range objects {
+		for f := range c.objFields[key(o)] {
+			out[f] = true
+		}
+	}
+	return out
+}
+
+// addFields adds fs to an object's fields and reports whether that grew it.
+func (c *Catalog) addFields(object string, fs map[string]bool) bool {
+	cur := c.objFields[object]
+	if cur == nil {
+		cur = map[string]bool{}
+		c.objFields[object] = cur
+	}
+	grew := false
+	for f := range fs {
+		if !cur[f] {
+			cur[f], grew = true, true
+		}
+	}
+	return grew
+}
+
 // proxiesField reports a by-name proxy table (ClickHouse Merge, Distributed,
 // Buffer) with a column named like a masked one. Merge picks its sources by
 // regular expression, which names cannot follow; but a proxy reads columns
@@ -116,7 +182,7 @@ func (c *Catalog) taints(o Object, sc *guard.Scan) bool {
 	if c.DB.MaskMode() == model.MaskStrict {
 		// The engine cannot trace columns: a definition that names a masked
 		// column, or expands rows in a way names cannot follow, hides them.
-		return len(sc.Match(c.fields)) > 0 || strictRowExpansion(sc) != ""
+		return len(sc.Match(c.fieldsOf(sc.Match(c.Marked)))) > 0 || strictRowExpansion(sc) != ""
 	}
 	// Origin engines see through views, but not into routines, and SQLite
 	// and SQL Server report wrong origins for some set operations.
@@ -133,6 +199,7 @@ func (c *Catalog) materializedTargets(objs []Object, scans []*guard.Scan) {
 		}
 		if t := scans[i].MaterializedTarget(); t != "" {
 			c.Marked[t], c.Tainted[t] = true, true
+			c.addFields(t, c.objFields[key(o.Name)])
 		}
 	}
 }
@@ -175,22 +242,12 @@ func (c *Catalog) WithDerived(rules []Rule) *Catalog {
 }
 
 // fieldsFor returns the masked names that count for a statement citing the
-// given objects: the masked columns, plus the derived columns of the views
-// it cites.
+// given objects: the fields of each (see objFields), plus the derived
+// columns of the views it cites.
 func (c *Catalog) fieldsFor(cites []string) map[string]bool {
-	extra := false
+	out := c.fieldsOf(cites)
 	for _, o := range cites {
-		extra = extra || len(c.derived[o]) > 0
-	}
-	if !extra {
-		return c.fields
-	}
-	out := map[string]bool{}
-	for f := range c.fields {
-		out[f] = true
-	}
-	for _, o := range cites {
-		for f := range c.derived[o] {
+		for f := range c.derived[key(o)] {
 			out[f] = true
 		}
 	}
@@ -213,5 +270,5 @@ func (c *Catalog) ColumnMasked(schema, table, column string) bool {
 	if c.Policy.Match(schema, table, column) || c.Tainted[key(table)] {
 		return true
 	}
-	return c.Strict() && c.fields[key(column)]
+	return c.Strict() && c.objFields[key(table)][key(column)]
 }

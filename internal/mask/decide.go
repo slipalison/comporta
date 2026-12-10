@@ -88,11 +88,12 @@ func MaskedNames(names []string, masked []bool) []string {
 }
 
 // ByName is the strict engines' decision: a result column is masked when its
-// name is a masked column's (this is what keeps SELECT * safe).
-func (c *Catalog) ByName(names []string) []bool {
+// name is that of a masked column the statement's objects carry (this is
+// what keeps SELECT * safe).
+func ByName(st *Statement, names []string) []bool {
 	out := make([]bool, len(names))
 	for i, n := range names {
-		out[i] = c.fields[key(n)]
+		out[i] = st.Fields[key(n)]
 	}
 	return out
 }

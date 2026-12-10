@@ -98,7 +98,7 @@ func RunMaskedSQL(ctx context.Context, pool *sql.DB, dbType model.DBType, req Ma
 	case err != nil || !st.Touches():
 		return res, nil, err
 	}
-	return res, maskedColumns(cat, pre, res), nil
+	return res, maskedColumns(cat, st, pre, res), nil
 }
 
 // preflight describes the statement before it runs (origin engines only)
@@ -173,7 +173,7 @@ func joinNames(cat *mask.Catalog, req MaskedSQL) string {
 // maskedColumns is the final decision for the result as it came back. When
 // the described columns do not line up with the result, every column is
 // masked rather than guessing.
-func maskedColumns(cat *mask.Catalog, pre []bool, res *Result) []bool {
+func maskedColumns(cat *mask.Catalog, st *mask.Statement, pre []bool, res *Result) []bool {
 	if len(res.Columns) == 0 {
 		return nil
 	}
@@ -182,7 +182,7 @@ func maskedColumns(cat *mask.Catalog, pre []bool, res *Result) []bool {
 		for i, c := range res.Columns {
 			names[i] = c.Name
 		}
-		return cat.ByName(names)
+		return mask.ByName(st, names)
 	}
 	if len(pre) == len(res.Columns) {
 		return pre
