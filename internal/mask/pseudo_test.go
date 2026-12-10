@@ -39,3 +39,19 @@ func TestDeriveKey(t *testing.T) {
 		t.Fatal("different master keys gave the same mask key")
 	}
 }
+
+func TestTokenFamilies(t *testing.T) {
+	p := NewPseudonymizer([]byte("k"))
+	col, der := p.TokenIn(FromColumn, "1990-01-01"), p.TokenIn(Derived, "1990-01-01")
+	if col == der || p.Token("1990-01-01") != col {
+		t.Fatalf("families must differ, and Token is FromColumn: %v %v", col, der)
+	}
+	for _, tok := range []any{col, der} {
+		if s, _ := tok.(string); len(s) != len(TokenPrefix)+tokenHexLen || s[:len(TokenPrefix)] != TokenPrefix {
+			t.Errorf("format: %v", tok)
+		}
+	}
+	if p.TokenIn(Derived, nil) != nil {
+		t.Error("nil stays nil")
+	}
+}

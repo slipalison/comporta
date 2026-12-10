@@ -161,3 +161,32 @@ func TestMaskedThroughTools(t *testing.T) {
 	out, isErr = callTool(t, session, "describe_schema", map[string]any{"connection": "m", "object": "users"})
 	failIf(t, isErr || !strings.Contains(out, `"masked"`), "%s", out)
 }
+
+// Regression: a value the query chooses must never get the token of a
+// stored value, or a dictionary of guesses could be looked up.
+func TestMaskedChosenValueNeverMatchesStoredToken(t *testing.T) {
+	f, conn := newMaskFixture(t)
+	stored := func(q string) string {
+		out, isErr := runDirect(t, f, conn, "sql_query", q, false)
+		failIf(t, isErr, "%s: %s", q, out)
+		var res struct {
+			Rows [][]any `json:"rows"`
+		}
+		failIf(t, json.Unmarshal([]byte(out), &res) != nil || len(res.Rows) == 0, "%s", out)
+		s, _ := res.Rows[0][0].(string)
+		return s
+	}
+	real := stored("SELECT cpf FROM users WHERE id = 1")
+	failIf(t, real != stored("SELECT doc FROM v_users WHERE id = 1"), "a view keeps the column's token")
+	for _, q := range []string{
+		"SELECT '111.111.111-11' AS cpf FROM users WHERE id = 1",
+		"SELECT cpf FROM (SELECT '111.111.111-11' AS cpf FROM users) WHERE 1",
+		"SELECT '111.111.111-11' AS cpf FROM users UNION ALL SELECT cpf FROM users WHERE 0",
+		"SELECT coalesce(NULL, '111.111.111-11') AS cpf FROM users WHERE id = 1",
+		"SELECT cpf FROM users WHERE id = 1 UNION ALL SELECT '111.111.111-11'",
+	} {
+		got := stored(q)
+		failIf(t, !strings.HasPrefix(got, "masked:"), "%s: not masked: %s", q, got)
+		failIf(t, got == real, "%s: a chosen value got the stored token %s", q, got)
+	}
+}

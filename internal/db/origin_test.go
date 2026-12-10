@@ -47,7 +47,7 @@ func newMaskEnv(t *testing.T) *maskEnv {
 	return &maskEnv{t: t, pool: pool, db: model.SQLite, pol: mask.Compile([]model.Mask{{Object: "users", Field: "cpf"}})}
 }
 
-func (e *maskEnv) run(query string, write bool) (*Result, []bool, error) {
+func (e *maskEnv) run(query string, write bool) (*Result, []mask.Family, error) {
 	e.t.Helper()
 	an, err := guard.AnalyzeSQL(e.db, query)
 	failIf(e.t, err != nil, "%s: %v", query, err)
@@ -68,7 +68,7 @@ func (e *maskEnv) masked(query string) []string {
 	}
 	var names []string
 	for i, c := range res.Columns {
-		if i < len(m) && m[i] {
+		if i < len(m) && m[i] != mask.Clear {
 			names = append(names, c.Name)
 		}
 	}
@@ -149,7 +149,7 @@ func TestMaskedSQLiteNoValueLeaks(t *testing.T) {
 		failIf(t, err != nil, "%s: %v", q, err)
 		for _, row := range res.Rows {
 			for i, v := range row {
-				if s, ok := v.(string); ok && strings.Contains(s, "111.111") && !m[i] {
+				if s, ok := v.(string); ok && strings.Contains(s, "111.111") && m[i] == mask.Clear {
 					t.Errorf("%s: column %s leaks %q", q, res.Columns[i].Name, s)
 				}
 			}
@@ -170,7 +170,7 @@ func TestMaskedSQLiteWrites(t *testing.T) {
 	e.refused("DROP VIEW v_safe", true, "DDL that names v_safe")
 
 	res, m, err := e.run("UPDATE users SET name = 'x' WHERE id = 2 RETURNING id, name", true)
-	failIf(t, err != nil || res.RowCount != 1 || slices.Contains(m, true), "allowed write: %+v %v %v", res, m, err)
+	failIf(t, err != nil || res.RowCount != 1 || slices.ContainsFunc(m, func(f mask.Family) bool { return f != mask.Clear }), "allowed write: %+v %v %v", res, m, err)
 	res, _, err = e.run("INSERT INTO orders (user_id, total) VALUES (1, 5)", true)
 	failIf(t, err != nil || *res.RowsAffected != 1, "plain insert: %+v %v", res, err)
 }

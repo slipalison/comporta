@@ -67,7 +67,7 @@ func (s *session) describe(query string, args []any) ([]mask.Origin, error) {
 // before running it and mask each column by where it comes from; strict
 // engines mask by name and refuse what names cannot follow (see
 // mask.Catalog.Check).
-func RunMaskedSQL(ctx context.Context, pool *sql.DB, dbType model.DBType, req MaskedSQL) (*Result, []bool, error) {
+func RunMaskedSQL(ctx context.Context, pool *sql.DB, dbType model.DBType, req MaskedSQL) (*Result, []mask.Family, error) {
 	s, err := newSession(ctx, pool, dbType)
 	if err != nil {
 		return nil, nil, err
@@ -81,7 +81,7 @@ func RunMaskedSQL(ctx context.Context, pool *sql.DB, dbType model.DBType, req Ma
 	if err := cat.Check(req.Analysis, st); err != nil {
 		return nil, nil, err
 	}
-	var pre []bool
+	var pre []mask.Family
 	if st.Touches() {
 		if pre, err = s.preflight(cat, st, req); err != nil {
 			return nil, nil, err
@@ -102,8 +102,8 @@ func RunMaskedSQL(ctx context.Context, pool *sql.DB, dbType model.DBType, req Ma
 }
 
 // preflight describes the statement before it runs (origin engines only)
-// and returns which result columns to mask, or nil when it returns none.
-func (s *session) preflight(cat *mask.Catalog, st *mask.Statement, req MaskedSQL) ([]bool, error) {
+// and returns how to mask each result column, or nil when it returns none.
+func (s *session) preflight(cat *mask.Catalog, st *mask.Statement, req MaskedSQL) ([]mask.Family, error) {
 	if cat.Strict() {
 		return nil, nil
 	}
@@ -126,7 +126,7 @@ func (s *session) preflight(cat *mask.Catalog, st *mask.Statement, req MaskedSQL
 			d.Masked[i] = d.Masked[i] || tainted[k]
 		}
 	}
-	return d.Masked, nil
+	return d.Families(), nil
 }
 
 // planTaint decides PostgreSQL columns without origin from the plan. If the
@@ -172,8 +172,8 @@ func joinNames(cat *mask.Catalog, req MaskedSQL) string {
 
 // maskedColumns is the final decision for the result as it came back. When
 // the described columns do not line up with the result, every column is
-// masked rather than guessing.
-func maskedColumns(cat *mask.Catalog, st *mask.Statement, pre []bool, res *Result) []bool {
+// masked (Derived) rather than guessing.
+func maskedColumns(cat *mask.Catalog, st *mask.Statement, pre []mask.Family, res *Result) []mask.Family {
 	if len(res.Columns) == 0 {
 		return nil
 	}
@@ -187,9 +187,9 @@ func maskedColumns(cat *mask.Catalog, st *mask.Statement, pre []bool, res *Resul
 	if len(pre) == len(res.Columns) {
 		return pre
 	}
-	out := make([]bool, len(res.Columns))
+	out := make([]mask.Family, len(res.Columns))
 	for i := range out {
-		out[i] = true
+		out[i] = mask.Derived
 	}
 	return out
 }

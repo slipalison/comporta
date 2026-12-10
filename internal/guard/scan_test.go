@@ -143,6 +143,29 @@ func TestScanCompoundAndSequences(t *testing.T) {
 	}
 }
 
+func TestScanPositionalInserts(t *testing.T) {
+	for q, want := range map[string]string{
+		"INSERT INTO users VALUES (1, 'a', 'b')":  "USERS",
+		"INSERT INTO app.users SELECT * FROM x":   "APP.USERS",
+		`INSERT INTO "Users" (SELECT 1)`:          "Users",
+		"INSERT OR REPLACE INTO users VALUES (1)": "USERS",
+		"REPLACE INTO users VALUES (1)":           "USERS",
+		"INSERT users VALUES (1)":                 "USERS",
+		"INSERT INTO TABLE users VALUES (1)":      "USERS",
+		"INSERT INTO users AS u VALUES (1)":       "USERS",
+		"MERGE INTO users u USING s ON u.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id)": "USERS",
+		"INSERT INTO users (id, name) VALUES (1, 'a')":                                         "",
+		"INSERT INTO users AS u (id) VALUES (1)":                                               "",
+		"MERGE INTO users u USING s ON true WHEN NOT MATCHED THEN INSERT (id) VALUES (1)":      "",
+		"SELECT 1": "",
+	} {
+		got := mustScan(t, model.Postgres, q).PositionalInserts()
+		if (want == "") != (len(got) == 0) || (want != "" && got[0] != want) {
+			t.Errorf("%s: %v, want %q", q, got, want)
+		}
+	}
+}
+
 func TestScanCallArgs(t *testing.T) {
 	s := mustScan(t, model.ClickHouse, "SELECT dictGet('db.d', 'a', 1), joinGet(db.`j`, 'b', 2), dictGet(concat('d_', 'u'), 'c', 3), dictHas('d')")
 	want := []Call{{"dictget", "db.d"}, {"joinget", "DB.j"}, {"dictget", ""}, {"concat", "d_"}, {"dicthas", "d"}}

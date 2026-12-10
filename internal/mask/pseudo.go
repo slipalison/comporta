@@ -41,13 +41,41 @@ func NewPseudonymizer(key []byte) *Pseudonymizer {
 	return &Pseudonymizer{key: append([]byte(nil), key...)}
 }
 
-// Token returns the pseudonym of v. Nil stays nil: whether a value is set is
-// not hidden.
-func (p *Pseudonymizer) Token(v any) any {
+// Family says why a result column is masked, and keeps the two kinds of
+// tokens apart.
+type Family byte
+
+const (
+	// Clear: not masked.
+	Clear Family = iota
+	// FromColumn: the values are read straight from a masked column (an
+	// origin the engine traced, or a strict engine's column named like a
+	// masked one). Their tokens identify stored values.
+	FromColumn
+	// Derived: the values may come from masked data (an expression, a
+	// literal, a set operation, a whole row). They get tokens of another
+	// family, so a query cannot make the token of a value it chose and
+	// look it up among the stored ones (SELECT '1990-01-01' AS birth_date).
+	Derived
+)
+
+// Token returns the pseudonym of v read from a masked column (FromColumn).
+// Nil stays nil: whether a value is set is not hidden.
+func (p *Pseudonymizer) Token(v any) any { return p.TokenIn(FromColumn, v) }
+
+// TokenIn returns the pseudonym of v in a family: the same value gives
+// different tokens in FromColumn and Derived. Both look alike: "masked:"
+// and 12 hexadecimal characters.
+func (p *Pseudonymizer) TokenIn(f Family, v any) any {
 	if v == nil {
 		return nil
 	}
+	tag := byte('a')
+	if f != FromColumn {
+		tag = 'b'
+	}
 	mac := hmac.New(sha256.New, p.key)
+	mac.Write([]byte{tag, 0})
 	mac.Write(canonical(v))
 	return TokenPrefix + hex.EncodeToString(mac.Sum(nil))[:tokenHexLen]
 }

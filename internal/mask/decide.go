@@ -20,6 +20,9 @@ type Origin struct {
 // Decision says which result columns to mask.
 type Decision struct {
 	Masked []bool
+	// FromColumn marks the masked columns whose trusted origin is a masked
+	// column (see Family); the others are Derived.
+	FromColumn []bool
 	// Explain lists the columns that are not masked yet but have no origin
 	// in a PostgreSQL statement that reads a marked object: whether they
 	// carry masked data depends on the plan (see PlanTaint).
@@ -28,11 +31,12 @@ type Decision struct {
 
 // Decide applies the origin rules to the described result columns.
 func (c *Catalog) Decide(st *Statement, origins []Origin) Decision {
-	d := Decision{Masked: make([]bool, len(origins))}
+	d := Decision{Masked: make([]bool, len(origins)), FromColumn: make([]bool, len(origins))}
 	trusted := c.originsTrusted(st)
 	for i, o := range origins {
 		if o.Known && trusted {
-			d.Masked[i] = c.originMasked(o)
+			f := c.originFamily(o)
+			d.Masked[i], d.FromColumn[i] = f != Clear, f == FromColumn
 			continue
 		}
 		if c.unknownMasked(st, o) || (!trusted && st.StarOverMarked) {
@@ -49,7 +53,7 @@ func (c *Catalog) Decide(st *Statement, origins []Origin) Decision {
 // originsTrusted is false when the engine's origins may be wrong for this
 // statement: SQLite and SQL Server set operations (see untrustedOrigins),
 // or, where the engine resolves views itself, a view the gateway cannot see
-// through. PostgreSQL reports a view as the origin, which originMasked
+// through. PostgreSQL reports a view as the origin, which originFamily
 // checks directly.
 func (c *Catalog) originsTrusted(st *Statement) bool {
 	if untrustedOrigins(c.DB, st.Scan) {
@@ -58,12 +62,32 @@ func (c *Catalog) originsTrusted(st *Statement) bool {
 	return c.DB == model.Postgres || !st.CitesTainted
 }
 
-func (c *Catalog) originMasked(o Origin) bool {
+// originFamily decides a column with a trusted origin: a masked column's
+// values are FromColumn; a whole row of a marked object, or a column of an
+// object the gateway cannot see through, is Derived.
+func (c *Catalog) originFamily(o Origin) Family {
 	t := key(o.Table)
-	if o.WholeRow {
-		return c.Marked[t]
+	switch {
+	case o.WholeRow && c.Marked[t], !o.WholeRow && c.Tainted[t]:
+		return Derived
+	case !o.WholeRow && c.Policy.Match(o.Schema, o.Table, o.Column):
+		return FromColumn
 	}
-	return c.Policy.Match(o.Schema, o.Table, o.Column) || c.Tainted[t]
+	return Clear
+}
+
+// Families turns the decision into a family per column.
+func (d Decision) Families() []Family {
+	out := make([]Family, len(d.Masked))
+	for i, m := range d.Masked {
+		switch {
+		case m && d.FromColumn[i]:
+			out[i] = FromColumn
+		case m:
+			out[i] = Derived
+		}
+	}
+	return out
 }
 
 // unknownMasked decides a column without a trustworthy origin: an
@@ -94,11 +118,14 @@ func MaskedNames(names []string, masked []bool) []string {
 
 // ByName is the strict engines' decision: a result column is masked when its
 // name is that of a masked column the statement's objects carry (this is
-// what keeps SELECT * safe).
-func ByName(st *Statement, names []string) []bool {
-	out := make([]bool, len(names))
+// what keeps SELECT * safe). Strict engines refuse whatever could rename a
+// value into such a column, so its values are FromColumn.
+func ByName(st *Statement, names []string) []Family {
+	out := make([]Family, len(names))
 	for i, n := range names {
-		out[i] = st.Fields[key(n)]
+		if st.Fields[key(n)] {
+			out[i] = FromColumn
+		}
 	}
 	return out
 }

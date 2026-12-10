@@ -233,12 +233,12 @@ func (s *Server) runMaskedSQL(ctx context.Context, c *call, conn model.Connectio
 	if err != nil {
 		return c.failErr(ctx, conn, err)
 	}
-	for i, m := range masked {
-		if !m {
+	for i, f := range masked {
+		if f == mask.Clear {
 			continue
 		}
 		for r, row := range res.Rows {
-			row[i] = s.pseudo.Token(res.FullValue(r, i))
+			row[i] = s.pseudo.TokenIn(f, res.FullValue(r, i))
 		}
 		res.Masked = append(res.Masked, res.Columns[i].Name)
 	}

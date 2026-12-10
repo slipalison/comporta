@@ -218,6 +218,92 @@ func (s *Scan) plainArg(i int) string {
 	return strings.Join(parts, ".")
 }
 
+// Words that may sit between INSERT (or REPLACE) and its target.
+var insertNoise = map[string]bool{
+	"INTO": true, "TABLE": true, "OVERWRITE": true, "IGNORE": true, "LOW_PRIORITY": true, "DELAYED": true,
+	"HIGH_PRIORITY": true, "OR": true, "REPLACE": true, "ROLLBACK": true, "ABORT": true, "FAIL": true,
+}
+
+// PositionalInserts returns the targets (as written, possibly qualified) of
+// the INSERTs that give no column list, so that their values land in the
+// table's columns by position: INSERT INTO t VALUES (...), INSERT INTO t
+// SELECT ..., MERGE ... WHEN NOT MATCHED THEN INSERT VALUES (...).
+func (s *Scan) PositionalInserts() []string {
+	var out []string
+	for i, t := range s.toks {
+		if t.kind != tkWord || (t.text != "INSERT" && !(t.text == "REPLACE" && s.word(i+1) == "INTO")) {
+			continue
+		}
+		j := i + 1
+		for s.kind(j) == tkWord && insertNoise[s.toks[j].text] {
+			j++
+		}
+		if target, ok := s.positionalTarget(j); ok {
+			out = append(out, target)
+		}
+	}
+	return out
+}
+
+// positionalTarget reads an INSERT's target at j and whether a column list
+// follows it. A MERGE's INSERT has no target of its own: its table is the
+// MERGE's.
+func (s *Scan) positionalTarget(j int) (string, bool) {
+	switch {
+	case s.word(j) == "VALUES" || s.word(j) == "DEFAULT":
+		return s.mergeTarget(), true
+	case s.kind(j) == tkLParen:
+		return "", false
+	}
+	start := j
+	for s.kind(j+1) == tkDot {
+		j += 2
+	}
+	target := s.name(start, j)
+	if target == "" {
+		return "", false
+	}
+	j++
+	if s.word(j) == "AS" {
+		j += 2
+	}
+	if s.kind(j) != tkLParen {
+		return target, true
+	}
+	// INSERT INTO t (SELECT ...) is a query in parentheses, not a list.
+	w := s.word(j + 1)
+	return target, w == "SELECT" || w == "WITH" || w == "VALUES" || w == "TABLE"
+}
+
+func (s *Scan) mergeTarget() string {
+	for i, t := range s.toks {
+		if t.kind == tkWord && t.text == "MERGE" {
+			j := i + 1
+			if s.word(j) == "INTO" {
+				j++
+			}
+			start := j
+			for s.kind(j+1) == tkDot {
+				j += 2
+			}
+			return s.name(start, j)
+		}
+	}
+	return ""
+}
+
+// name joins the identifiers of a dotted name from start to end, or "".
+func (s *Scan) name(start, end int) string {
+	var parts []string
+	for k := start; k <= end; k += 2 {
+		if kk := s.kind(k); kk != tkWord && kk != tkIdent {
+			return ""
+		}
+		parts = append(parts, s.toks[k].text)
+	}
+	return strings.Join(parts, ".")
+}
+
 // Verb returns the statement's first code word, upper case, or "".
 func (s *Scan) Verb() string {
 	if len(s.toks) == 0 || s.toks[0].kind != tkWord {

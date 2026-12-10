@@ -259,11 +259,27 @@ func (c *Catalog) checkDeniedWords(st *Statement) error {
 	return nil
 }
 
+// positionalInsert returns the first table with masked columns that the
+// statement inserts into without a column list, or "". Such a write sets
+// the masked column to a value of the caller's choosing, which reading it
+// back would pseudonymize as a stored value.
+func (c *Catalog) positionalInsert(st *Statement) string {
+	for _, t := range st.Scan.PositionalInserts() {
+		if _, name := splitObject(t); c.Policy.Tables()[name] {
+			return name
+		}
+	}
+	return ""
+}
+
 // checkWrite keeps writes and DDL from copying masked values somewhere they
 // are no longer masked.
 func (c *Catalog) checkWrite(an guard.Analysis, st *Statement) error {
 	if obj := routineDDL(st.Scan); obj != "" {
 		return refuse("CREATE/ALTER %s is not allowed on a connection with masked columns: its body can build SQL at run time that reads masked columns where the gateway cannot see it.", obj)
+	}
+	if t := c.positionalInsert(st); t != "" {
+		return refuse("an INSERT into %s without a column list would write values into its masked columns by position. List the columns you write, without the masked ones.", t)
 	}
 	if len(st.Mentions) > 0 {
 		return refuse("writes and DDL cannot name masked columns (%s, also in strings and comments): the value would be copied where it is no longer masked. Remove them from the command.", list(st.Mentions))

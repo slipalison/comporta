@@ -271,6 +271,12 @@ func TestCheckOriginAndWrites(t *testing.T) {
 		{model.MySQL, "LOAD DATA INFILE '/tmp/u' INTO TABLE orders", "LOAD is not available"},
 		{model.SQLServer, "BULK INSERT orders FROM '/tmp/u'", "BULK is not available"},
 		{model.Postgres, "SELECT pg_read_file('/tmp/u')", "pg_read_file() is not available"},
+		// Regression: a positional INSERT writes a chosen value into cpf, whose
+		// token read back would be that of a stored value.
+		{model.Postgres, "INSERT INTO users VALUES (9, 'x', '1990-01-01')", "without a column list"},
+		{model.MySQL, "INSERT INTO users SELECT * FROM staging", "without a column list"},
+		{model.Postgres, "INSERT INTO users (id, name) VALUES (9, 'x')", ""},
+		{model.Postgres, "INSERT INTO orders VALUES (9, 1, 'x')", ""},
 		// Regression: a routine created now could assemble SQL from fragments later.
 		{model.Postgres, "CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$", "CREATE/ALTER FUNCTION"},
 		{model.Postgres, "CREATE OR REPLACE TRIGGER t AFTER INSERT ON orders FOR EACH ROW EXECUTE FUNCTION f()", "CREATE/ALTER TRIGGER"},
@@ -377,12 +383,12 @@ func TestDecide(t *testing.T) {
 	}
 	sc2 := strictCatalog(model.MySQL)
 	_, sc = scanOf(t, model.MySQL, "SELECT * FROM users")
-	if got := ByName(sc2.Analyze(sc), []string{"CPF", "name"}); !got[0] || got[1] {
+	if got := ByName(sc2.Analyze(sc), []string{"CPF", "name"}); got[0] != FromColumn || got[1] != Clear {
 		t.Fatal(got)
 	}
 	// Regression: orders.cpf is not protected because users.cpf is.
 	_, sc = scanOf(t, model.MySQL, "SELECT * FROM orders")
-	if got := ByName(sc2.Analyze(sc), []string{"cpf"}); got[0] {
+	if got := ByName(sc2.Analyze(sc), []string{"cpf"}); got[0] != Clear {
 		t.Fatal(got)
 	}
 }
