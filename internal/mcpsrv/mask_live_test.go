@@ -352,10 +352,9 @@ func liveMaskMySQL(t *testing.T, env string, mariadb bool) {
 	l.expectMasked(map[string][]string{
 		"SELECT * FROM users": {"cpf"},
 		"SELECT u.*, o.* FROM users u JOIN orders o ON o.user_id = u.id": {"cpf", "cpf"},
-		"SELECT * FROM v_names":                   nil,
-		"SELECT upper(name) FROM users":           nil,
-		"SELECT count(*) FROM users":              nil,
-		"SELECT * FROM users NATURAL JOIN orders": {"cpf"},
+		"SELECT * FROM v_names":         nil,
+		"SELECT upper(name) FROM users": nil,
+		"SELECT count(*) FROM users":    nil,
 	})
 	refusals := map[string]string{
 		"SELECT name FROM (SELECT cpf AS name FROM users) t":           "cpf is masked",
@@ -372,6 +371,7 @@ func liveMaskMySQL(t *testing.T, env string, mariadb bool) {
 		"CALL p()":                                                     "CALL is not available",
 		"SELECT * FROM users INTO OUTFILE '/tmp/u'":                    "INTO OUTFILE is not available",
 		"SELECT LOAD_FILE('/etc/hostname')":                            "load_file() is not available",
+		"SELECT * FROM users NATURAL JOIN orders":                      "NATURAL JOIN",
 	}
 	if !mariadb {
 		refusals["SELECT d FROM (SELECT * FROM users) t(a, b, c, d)"] = "a * inside parentheses"
