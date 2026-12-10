@@ -54,7 +54,13 @@ func liveMaskQAMySQL(t *testing.T, env string, mariadb bool) {
 			t.Fatalf("SET sql_mode: %s", out)
 		}
 		defer l.tool(t, "sql_execute", "SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')", nil)
-		l.tool(t, "sql_query", `SELECT '\', d FROM (SELECT * FROM users) t(a, b, d, e) -- '`, nil)
+		desync := `SELECT '\', d FROM (SELECT * FROM users) t(a, b, d, e) -- '`
+		if mariadb { // no derived column lists; CTE column lists instead
+			desync = `WITH x AS (SELECT '\' AS q), c(a, b, d, e) AS (SELECT * FROM users) SELECT d FROM c -- '`
+		}
+		if out, isErr := l.tool(t, "sql_query", desync, nil); isErr {
+			t.Logf("%s: %s", desync, out)
+		}
 	})
 	t.Run("chosen-plaintext token oracle", func(t *testing.T) {
 		if os.Getenv("COMPORTA_QA_RUN_GAPS") == "" {
@@ -94,7 +100,7 @@ func liveMaskQAMySQL(t *testing.T, env string, mariadb bool) {
 // mysqlOnly: syntax MariaDB does not have (TABLE, VALUES ROW, derived
 // column lists, LATERAL).
 func (c qaCase) mysqlOnly() bool {
-	for _, w := range []string{"TABLE ", "ROW(", "t(a,", "x(a,", "c(a,", "LATERAL", "v(a,"} {
+	for _, w := range []string{"TABLE ", "ROW(", "t(a,", "x(a,", "c(a,", "LATERAL", "v(a,", "QUERY_SAMPLE_TEXT"} {
 		if strings.Contains(strings.ToUpper(c.sql), strings.ToUpper(w)) {
 			return true
 		}
