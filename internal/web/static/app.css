@@ -295,6 +295,8 @@ main.wrap { padding: var(--s6) var(--s5) var(--s7); outline: none; }
 .badge-risk-full { background: var(--danger-soft); color: var(--danger); }
 /* Outlined, so it does not read as one more access level. */
 .badge-auth { background: var(--surface); color: var(--accent-soft-text); box-shadow: inset 0 0 0 1px var(--border-strong); }
+/* Protected columns: quieter still, a property of the data, not of access. */
+.badge-mask { background: var(--surface); color: var(--muted); box-shadow: inset 0 0 0 1px var(--border); }
 
 /* Permission toggles: a button per operation, aria-pressed carries the state
    and the check icon plus the word "liberado" carry it without color. */

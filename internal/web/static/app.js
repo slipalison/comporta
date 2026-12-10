@@ -301,15 +301,17 @@ function connCard(c) {
   </li>`;
 }
 
-// maskBadge says how many columns of a connection the AI sees only as codes;
-// its tooltip lists them. Nothing when there are none.
+// maskBadge says how many columns of a connection the AI sees only as codes.
+// The list is in the tooltip and, for keyboards, touch and screen readers,
+// in visually hidden text. Nothing when there are none.
 const MASK_TITLE_MAX = 15;
 function maskBadge(masks) {
   if (!masks?.length) return "";
   const names = masks.map(maskLabel).sort(byLabel);
   const rest = names.length - MASK_TITLE_MAX;
-  const list = names.slice(0, MASK_TITLE_MAX).join("\n") + (rest > 0 ? `\n${t("mask.more", { n: rest })}` : "");
-  return `<span class="badge badge-auth" title="${esc(t("mask.badgeTitle", { list }))}">${icon("shield")}${esc(t("mask.badge", { n: masks.length }))}</span>`;
+  const shown = names.slice(0, MASK_TITLE_MAX);
+  if (rest > 0) shown.push(t("mask.more", { n: rest }));
+  return `<span class="badge badge-mask" title="${esc(t("mask.badgeTitle", { list: shown.join("\n") }))}">${icon("shield")}${esc(t("mask.badge", { n: masks.length }))}<span class="sr-only">${esc(t("mask.badgeList", { list: shown.join(", ") }))}</span></span>`;
 }
 
 // ----------------------------------------------------- connection filters
@@ -807,16 +809,28 @@ function renderMasks() {
   const open = maskOpen();
   maskChips.innerHTML = (open ? state.masks : state.masks.slice(0, shown)).map(maskChip).join("");
   maskChips.hidden = n === 0;
-  $("#mask-none").hidden = n > 0;
   maskMore.hidden = rest <= 0;
   maskMore.textContent = open ? t("mask.less") : t("mask.more", { n: rest });
+  if (open || rest <= 0) maskMore.removeAttribute("aria-label");
+  else maskMore.setAttribute("aria-label", t("mask.moreAria", { n: rest }));
+  $("span", maskChoose).textContent = t(n ? "mask.edit" : "mask.protect");
+  renderMaskHelp(n);
+}
+
+// renderMaskHelp: while nothing is protected the section is one line, an
+// invitation and the button; what the AI gets is said once there is a chip.
+function renderMaskHelp(n) {
+  const mode = maskMode($("#c-type").value);
+  const help = $("#mask-help");
+  // Markup from i18n.js only: the sentence shows what a code looks like.
+  help.innerHTML = mode && n ? t(mode === "strict" ? "mask.strict" : "mask.origin") : "";
+  help.hidden = !n;
+  $("#mask-none").hidden = n > 0;
+  maskField.setAttribute("aria-describedby", n ? "mask-help" : "mask-none");
 }
 
 function updateMaskUI() {
-  const mode = maskMode($("#c-type").value);
-  maskField.hidden = !mode;
-  // Markup from i18n.js only: the sentence shows what a code looks like.
-  $("#mask-help").innerHTML = mode ? t(mode === "strict" ? "mask.strict" : "mask.origin") : "";
+  maskField.hidden = !maskMode($("#c-type").value);
   renderMasks();
 }
 
