@@ -118,7 +118,7 @@ func TestBuildCatalogStrict(t *testing.T) {
 	if ch.Tainted["dist"] || ch.Tainted["m_users"] {
 		t.Error("by-name proxies keep masking by name")
 	}
-	if r := check(t, ch, "SELECT tuple(*) FROM m_users"); r == "" {
+	if check(t, ch, "SELECT tuple(*) FROM m_users") == "" {
 		t.Error("tuple(*) over a Merge table must be refused")
 	}
 	if !ch.ColumnMasked("db", "users", "cpf") || ch.ColumnMasked("db", "users", "name") ||
@@ -391,11 +391,6 @@ func TestDecide(t *testing.T) {
 	if d.Masked[0] || d.Masked[1] || len(d.Explain) != 2 {
 		t.Fatalf("postgres mention: the plan decides: %+v", d)
 	}
-	lite := BuildCatalog(model.SQLite, usersPolicy(), nil)
-	_, sc0 := scanOf(t, model.SQLite, "SELECT upper(name), count(*) FROM users WHERE cpf = ?")
-	if d := lite.Decide(lite.Analyze(sc0), origins("upper", "count")); !d.Masked[0] || !d.Masked[1] {
-		t.Fatalf("sqlite mention masks every column without origin: %+v", d)
-	}
 	d = decide("SELECT 1 AS cpf, upper(doc) FROM v_users", origins("cpf", "upper"))
 	if !d.Masked[0] || d.Masked[1] || len(d.Explain) != 1 {
 		t.Fatalf("name masks; the derived mention goes to the plan: %+v", d)
@@ -408,18 +403,27 @@ func TestDecide(t *testing.T) {
 	if d.Masked[0] || len(d.Explain) != 0 {
 		t.Fatalf("nothing marked: %+v", d)
 	}
-	// SQLite: a compound statement's origins are not trusted.
-	lite = BuildCatalog(model.SQLite, usersPolicy(), nil)
-	_, sc := scanOf(t, model.SQLite, "SELECT name FROM users UNION SELECT name FROM users WHERE cpf > ''")
-	ld := lite.Decide(lite.Analyze(sc), []Origin{{Name: "name", Table: "users", Column: "name", Known: true}})
-	if !ld.Masked[0] {
-		t.Fatalf("sqlite compound: %+v", ld)
-	}
 	if got := MaskedNames([]string{"a", "b"}, []bool{false, true}); len(got) != 1 || got[0] != "b" {
 		t.Fatal(got)
 	}
+}
+
+func TestDecideSQLite(t *testing.T) {
+	lite := BuildCatalog(model.SQLite, usersPolicy(), nil)
+	_, sc := scanOf(t, model.SQLite, "SELECT upper(name), count(*) FROM users WHERE cpf = ?")
+	if d := lite.Decide(lite.Analyze(sc), origins("upper", "count")); !d.Masked[0] || !d.Masked[1] {
+		t.Fatalf("sqlite mention masks every column without origin: %+v", d)
+	}
+	// A compound statement's origins are not trusted.
+	_, sc = scanOf(t, model.SQLite, "SELECT name FROM users UNION SELECT name FROM users WHERE cpf > ''")
+	if d := lite.Decide(lite.Analyze(sc), []Origin{{Name: "name", Table: "users", Column: "name", Known: true}}); !d.Masked[0] {
+		t.Fatalf("sqlite compound: %+v", d)
+	}
+}
+
+func TestByName(t *testing.T) {
 	sc2 := strictCatalog(model.MySQL)
-	_, sc = scanOf(t, model.MySQL, "SELECT * FROM users")
+	_, sc := scanOf(t, model.MySQL, "SELECT * FROM users")
 	if got := ByName(sc2.Analyze(sc), []string{"CPF", "name"}); got[0] != FromColumn || got[1] != Clear {
 		t.Fatal(got)
 	}
