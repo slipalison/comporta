@@ -11,6 +11,7 @@ import (
 
 	"github.com/slipalison/comporta/internal/db"
 	"github.com/slipalison/comporta/internal/guard"
+	"github.com/slipalison/comporta/internal/mask"
 	"github.com/slipalison/comporta/internal/model"
 	"github.com/slipalison/comporta/internal/store"
 )
@@ -186,7 +187,7 @@ func TestMaskedChosenValueNeverMatchesStoredToken(t *testing.T) {
 		"SELECT cpf FROM users WHERE id = 1 UNION ALL SELECT '111.111.111-11'",
 	} {
 		got := stored(q)
-		failIf(t, !strings.HasPrefix(got, "masked:"), "%s: not masked: %s", q, got)
+		failIf(t, got != mask.DerivedValue, "%s: want %q, got %s", q, mask.DerivedValue, got)
 		failIf(t, got == real, "%s: a chosen value got the stored token %s", q, got)
 	}
 }

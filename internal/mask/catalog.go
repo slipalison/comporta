@@ -1,6 +1,8 @@
 package mask
 
 import (
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/slipalison/comporta/internal/guard"
@@ -56,6 +58,62 @@ type Catalog struct {
 	// masked name only counts when it reads an object that carries it, so
 	// that orders.cpf is not protected because users.cpf is.
 	objFields map[string]map[string]bool
+	// holders (strict engines): masked name → every object, marked or not,
+	// with a column of that name (see WithHolders). holdersUnknown: they
+	// could not be read.
+	holders        map[string]map[string]bool
+	holdersUnknown bool
+}
+
+// FieldNames lists the masked names objects carry, sorted.
+func (c *Catalog) FieldNames() []string {
+	set := map[string]bool{}
+	for _, fs := range c.objFields {
+		for f := range fs {
+			set[f] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(set))
+}
+
+// WithHolders records, per masked name, the objects of the database that
+// have a column with that name (names without schema); nil means they
+// could not be read. On strict engines a result column matched by name is
+// read straight from the masked column only when no other object the
+// statement cites has a column of the same name (SELECT * FROM orders,
+// users returns two cpf columns, one of them writable at will).
+func (c *Catalog) WithHolders(holders map[string][]string) *Catalog {
+	c.holdersUnknown = holders == nil
+	c.holders = map[string]map[string]bool{}
+	for f, objs := range holders {
+		set := map[string]bool{}
+		for _, o := range objs {
+			set[key(o)] = true
+		}
+		c.holders[key(f)] = set
+	}
+	return c
+}
+
+// ambiguous returns the masked names of a statement that another cited
+// object also has (strict engines only).
+func (c *Catalog) ambiguous(sc *guard.Scan, fields map[string]bool) map[string]bool {
+	if c.DB.MaskMode() != model.MaskStrict || c.holders == nil && !c.holdersUnknown {
+		return nil
+	}
+	out := map[string]bool{}
+	for f := range fields {
+		if c.holdersUnknown {
+			out[f] = true
+			continue
+		}
+		for _, o := range sc.Match(c.holders[f]) {
+			if !c.objFields[o][f] {
+				out[f] = true
+			}
+		}
+	}
+	return out
 }
 
 // BuildCatalog works out the closure of marked and tainted objects.

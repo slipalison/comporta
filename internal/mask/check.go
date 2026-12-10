@@ -144,6 +144,10 @@ type Statement struct {
 	// Fields are the masked names that count for this statement (see
 	// Catalog.fieldsFor).
 	Fields map[string]bool
+	// Ambiguous (strict engines): masked names that another object the
+	// statement cites also has, so a result column with that name may
+	// not come from the masked column.
+	Ambiguous map[string]bool
 	// Mentions are the masked column names (derived ones included) the
 	// statement names anywhere.
 	Mentions []string
@@ -161,6 +165,7 @@ type Statement struct {
 func (c *Catalog) Analyze(sc *guard.Scan) *Statement {
 	st := &Statement{Scan: sc, Cites: sc.Match(c.Marked)}
 	st.Fields = c.fieldsFor(st.Cites)
+	st.Ambiguous = c.ambiguous(sc, st.Fields)
 	st.StarOverMarked = len(st.Cites) > 0 && selectionStar(sc)
 	st.Mentions = sc.Match(st.Fields)
 	st.CitesTainted = len(sc.Match(c.Tainted)) > 0

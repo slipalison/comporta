@@ -391,6 +391,24 @@ func TestDecide(t *testing.T) {
 	if got := ByName(sc2.Analyze(sc), []string{"cpf"}); got[0] != Clear {
 		t.Fatal(got)
 	}
+	// Regression: next to orders, a column named cpf may hold orders.cpf,
+	// which anyone may write: no pseudonym of a stored value for it.
+	sc2.WithHolders(map[string][]string{"cpf": {"users", "orders"}})
+	for q, want := range map[string]Family{
+		"SELECT * FROM orders, users":                   Derived,
+		"SELECT * FROM users":                           FromColumn,
+		"SELECT * FROM users u JOIN users v USING (id)": FromColumn,
+	} {
+		_, sc = scanOf(t, model.MySQL, q)
+		if got := ByName(sc2.Analyze(sc), []string{"cpf"}); got[0] != want {
+			t.Errorf("%s: %v, want %v", q, got, want)
+		}
+	}
+	sc2.WithHolders(nil)
+	_, sc = scanOf(t, model.MySQL, "SELECT * FROM users")
+	if got := ByName(sc2.Analyze(sc), []string{"cpf", "x.cpf"}); got[0] != Derived || got[1] != Derived {
+		t.Errorf("holders unknown, or a qualified name: %v", got)
+	}
 }
 
 func TestPolicyUnqualified(t *testing.T) {

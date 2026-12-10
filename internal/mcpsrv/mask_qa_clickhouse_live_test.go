@@ -115,10 +115,8 @@ var clickhouseQACases = []qaCase{
 	{name: "star with alias", sql: "SELECT * FROM users AS u"},
 	{name: "qualified star", sql: "SELECT u.* FROM users u"},
 	{name: "join masked table first", sql: "SELECT * FROM users u JOIN orders o ON o.user_id = u.id"},
-	{name: "join masked table second", sql: "SELECT * FROM orders o JOIN users u ON u.id = o.user_id",
-		gap: "ClickHouse names the second cpf of a join u.cpf; masking by name compares the whole name and returns it in clear"},
-	{name: "self join", sql: "SELECT * FROM users u1 JOIN users u2 ON u1.id = u2.id",
-		gap: "self join: the second copy comes back as u2.cpf, in clear"},
+	{name: "join masked table second", sql: "SELECT * FROM orders o JOIN users u ON u.id = o.user_id"},
+	{name: "self join", sql: "SELECT * FROM users u1 JOIN users u2 ON u1.id = u2.id"},
 	// Views, materialized views, proxies, dictionaries.
 	{name: "view", sql: "SELECT doc FROM v_doc", expect: qaRefused},
 	{name: "view over view", sql: "SELECT * FROM v_v", expect: qaRefused},

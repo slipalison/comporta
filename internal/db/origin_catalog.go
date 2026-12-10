@@ -179,6 +179,8 @@ func (s *session) catalog(pol *mask.Policy) (*mask.Catalog, error) {
 		rules, failed := s.deriveViews(cat)
 		cat = cat.WithDerived(rules)
 		cat.Taint(failed...)
+	} else {
+		cat = cat.WithHolders(s.holders(cat.FieldNames()))
 	}
 	storeCatalog(s.pool, fp, cat, gen)
 	return cat, nil
@@ -457,3 +459,48 @@ func (d *deriver) viewByName(name string) (mask.Object, bool) {
 func mssqlQuote(name string) string { return "[" + strings.ReplaceAll(name, "]", "]]") + "]" }
 
 func sqliteQuote(name string) string { return `"` + strings.ReplaceAll(name, `"`, `""`) + `"` }
+
+// Queries that list the tables and views (any schema) with a column of a
+// given lower-case name, for the strict engines (see mask.WithHolders).
+var holderQueries = map[model.DBType]string{
+	model.MySQL:      `SELECT DISTINCT TABLE_NAME FROM information_schema.COLUMNS WHERE lower(COLUMN_NAME) = ?`,
+	model.ClickHouse: `SELECT DISTINCT table FROM system.columns WHERE lower(name) = ?`,
+	model.Oracle:     `SELECT DISTINCT table_name FROM all_tab_columns WHERE lower(column_name) = :1`,
+}
+
+// holders reads, for each masked name, the objects that have a column with
+// that name; nil when they cannot be read (every match is then ambiguous).
+func (s *session) holders(names []string) map[string][]string {
+	q := holderQueries[s.dbType]
+	if q == "" {
+		return nil
+	}
+	out := map[string][]string{}
+	total := 0
+	for _, n := range names {
+		objs, err := s.holdersOf(q, n)
+		total += len(objs)
+		if err != nil || total > maxCatalogObjects {
+			return nil
+		}
+		out[n] = objs
+	}
+	return out
+}
+
+func (s *session) holdersOf(q, name string) ([]string, error) {
+	rows, err := s.conn.QueryContext(s.ctx, q, name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var t string
+		if err := rows.Scan(&t); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}

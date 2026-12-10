@@ -1,6 +1,8 @@
 package mask
 
 import (
+	"strings"
+
 	"github.com/slipalison/comporta/internal/model"
 )
 
@@ -119,13 +121,27 @@ func MaskedNames(names []string, masked []bool) []string {
 // ByName is the strict engines' decision: a result column is masked when its
 // name is that of a masked column the statement's objects carry (this is
 // what keeps SELECT * safe). Strict engines refuse whatever could rename a
-// value into such a column, so its values are FromColumn.
+// value into such a column, so its values are FromColumn, unless another
+// cited object has a column of that name. A qualified name (ClickHouse
+// calls the second cpf of a join u.cpf) is masked by its last part, as
+// Derived: anything can be aliased to such a name.
 func ByName(st *Statement, names []string) []Family {
 	out := make([]Family, len(names))
 	for i, n := range names {
-		if st.Fields[key(n)] {
+		k := key(n)
+		switch {
+		case st.Fields[k] && !st.Ambiguous[k]:
 			out[i] = FromColumn
+		case st.Fields[k] || st.Fields[lastPart(k)]:
+			out[i] = Derived
 		}
 	}
 	return out
+}
+
+func lastPart(name string) string {
+	if i := strings.LastIndexByte(name, '.'); i >= 0 {
+		return name[i+1:]
+	}
+	return name
 }

@@ -159,7 +159,6 @@ func TestQAByNameQualified(t *testing.T) {
 	if !slices.Equal(got[:3], []Family{FromColumn, FromColumn, Clear}) {
 		t.Errorf("plain names: %v", got[:3])
 	}
-	skipGap(t, "ByName compares the whole column name: ClickHouse's u.cpf / u2.cpf (second copy in a join) is not masked")
 	if got[3] == Clear || got[4] == Clear {
 		t.Errorf("qualified names not masked: %v", got)
 	}

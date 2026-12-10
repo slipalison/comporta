@@ -42,16 +42,13 @@ func TestDeriveKey(t *testing.T) {
 
 func TestTokenFamilies(t *testing.T) {
 	p := NewPseudonymizer([]byte("k"))
-	col, der := p.TokenIn(FromColumn, "1990-01-01"), p.TokenIn(Derived, "1990-01-01")
-	if col == der || p.Token("1990-01-01") != col {
-		t.Fatalf("families must differ, and Token is FromColumn: %v %v", col, der)
+	col := p.TokenIn(FromColumn, "1990-01-01")
+	if s, _ := col.(string); len(s) != len(TokenPrefix)+tokenHexLen || s[:len(TokenPrefix)] != TokenPrefix || p.Token("1990-01-01") != col {
+		t.Errorf("FromColumn: %v", col)
 	}
-	for _, tok := range []any{col, der} {
-		if s, _ := tok.(string); len(s) != len(TokenPrefix)+tokenHexLen || s[:len(TokenPrefix)] != TokenPrefix {
-			t.Errorf("format: %v", tok)
+	for _, v := range []any{"1990-01-01", "0", nil} {
+		if got := p.TokenIn(Derived, v); got != DerivedValue {
+			t.Errorf("Derived %v: %v", v, got)
 		}
-	}
-	if p.TokenIn(Derived, nil) != nil {
-		t.Error("nil stays nil")
 	}
 }

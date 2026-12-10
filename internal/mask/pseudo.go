@@ -53,29 +53,32 @@ const (
 	// masked one). Their tokens identify stored values.
 	FromColumn
 	// Derived: the values may come from masked data (an expression, a
-	// literal, a set operation, a whole row). They get tokens of another
-	// family, so a query cannot make the token of a value it chose and
-	// look it up among the stored ones (SELECT '1990-01-01' AS birth_date).
+	// literal, a set operation, a whole row, an ambiguous name). They all
+	// become DerivedValue: a pseudonym of a value the query computes would
+	// let it compare its own guesses (a digit, a date) with pieces of the
+	// stored value (SUBSTRING(cpf, n, 1)) and rebuild it.
 	Derived
 )
+
+// DerivedValue replaces every value of a Derived column, NULL included
+// (whether an expression is NULL can depend on the masked value).
+const DerivedValue = "masked"
 
 // Token returns the pseudonym of v read from a masked column (FromColumn).
 // Nil stays nil: whether a value is set is not hidden.
 func (p *Pseudonymizer) Token(v any) any { return p.TokenIn(FromColumn, v) }
 
-// TokenIn returns the pseudonym of v in a family: the same value gives
-// different tokens in FromColumn and Derived. Both look alike: "masked:"
-// and 12 hexadecimal characters.
+// TokenIn returns what replaces v in a column of the family f: a
+// pseudonym ("masked:" and 12 hexadecimal characters) for FromColumn,
+// DerivedValue for Derived.
 func (p *Pseudonymizer) TokenIn(f Family, v any) any {
+	if f != FromColumn {
+		return DerivedValue
+	}
 	if v == nil {
 		return nil
 	}
-	tag := byte('a')
-	if f != FromColumn {
-		tag = 'b'
-	}
 	mac := hmac.New(sha256.New, p.key)
-	mac.Write([]byte{tag, 0})
 	mac.Write(canonical(v))
 	return TokenPrefix + hex.EncodeToString(mac.Sum(nil))[:tokenHexLen]
 }
