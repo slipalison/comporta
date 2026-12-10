@@ -40,6 +40,14 @@ func TestPlanTaint(t *testing.T) {
 		// Regression: (SubPlan 1) shows no reference; the subplan has to be read.
 		{"subplan", "SELECT (SELECT row_to_json(u2) FROM users u2 WHERE u2.id = u.id) AS j FROM users u", true},
 		{"initplan", "SELECT (SELECT max(name) FROM users) AS m", false},
+		// users has an inheritance child (users_old): its scans are users_1,
+		// users_2..., and the nodes above print the parent's alias.
+		{"inh_upper", "SELECT upper(name) FROM users ORDER BY 1", false},
+		{"inh_count", "SELECT count(*) FROM users WHERE cpf IS NULL", false},
+		// Regression: above a UNION, users.name stands for the arms' first
+		// column, cpf in the second arm.
+		{"inh_union", "SELECT x FROM (SELECT name AS x FROM users UNION SELECT cpf FROM users) s", true},
+		{"inh_union_all", "SELECT x FROM (SELECT name AS x FROM users UNION ALL SELECT cpf FROM users) s", true},
 	}
 	for _, tc := range cases {
 		_, sc := scanOf(t, model.Postgres, tc.sql)

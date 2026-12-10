@@ -154,12 +154,13 @@ func TestQAStrictDialects(t *testing.T) {
 // copy of a column in a join after its table alias (u.cpf, u2.cpf).
 func TestQAByNameQualified(t *testing.T) {
 	c := strictCatalog(model.ClickHouse)
-	got := c.ByName([]string{"cpf", "CPF", "name", "u.cpf", "u2.cpf"})
-	if !slices.Equal(got[:3], []bool{true, true, false}) {
+	_, sc := scanOf(t, model.ClickHouse, "SELECT * FROM users u JOIN users u2 ON u.id = u2.id")
+	got := ByName(c.Analyze(sc), []string{"cpf", "CPF", "name", "u.cpf", "u2.cpf"})
+	if !slices.Equal(got[:3], []Family{FromColumn, FromColumn, Clear}) {
 		t.Errorf("plain names: %v", got[:3])
 	}
 	skipGap(t, "ByName compares the whole column name: ClickHouse's u.cpf / u2.cpf (second copy in a join) is not masked")
-	if !got[3] || !got[4] {
+	if got[3] == Clear || got[4] == Clear {
 		t.Errorf("qualified names not masked: %v", got)
 	}
 }

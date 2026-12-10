@@ -45,7 +45,11 @@ type plan struct {
 	// subplans: "subplan 1", "initplan 2" and, before PostgreSQL 16, "$0"
 	// for the parameters an InitPlan returns → the subplan's node.
 	subplans map[string]*planNode
-	visited  map[*planNode]bool
+	// setTainted: aliases scanned under a set operation that returns
+	// something tainted. Above a UNION, EXPLAIN prints each output as its
+	// first arm's expression (users.name), whatever the other arms read.
+	setTainted map[string]bool
+	visited    map[*planNode]bool
 }
 
 // subplanRef finds the subplans an expression uses: (SubPlan 1),
@@ -102,7 +106,72 @@ func (c *Catalog) parsePlan(planJSON []byte, st *Statement) (*plan, error) {
 			p.derived[strings.ToLower(n.Alias)] = []*planNode{cte}
 		}
 	}
+	p.markSets()
 	return p, nil
+}
+
+// markSets fills setTainted, inner set operations first.
+func (p *plan) markSets() {
+	p.setTainted = map[string]bool{}
+	var sets []*planNode
+	walk(p.root, func(n *planNode) {
+		if setNodes[n.NodeType] && !inheritanceAppend(n) {
+			sets = append(sets, n)
+		}
+	})
+	for k := len(sets) - 1; k >= 0; k-- {
+		if p.anyColumnTainted(sets[k]) {
+			walk(sets[k], func(n *planNode) {
+				alias := strings.ToLower(n.Alias)
+				p.setTainted[alias] = true
+				if m := memberAlias.FindStringSubmatch(alias); m != nil {
+					p.setTainted[m[1]] = true
+				}
+			})
+		}
+	}
+}
+
+func (p *plan) anyColumnTainted(n *planNode) bool {
+	for i := range outputWidth(n) {
+		p.visited = map[*planNode]bool{}
+		if p.columnTainted(n, i) {
+			return true
+		}
+	}
+	return false
+}
+
+// outputWidth is how many columns a node returns; an Append may print none
+// and leave them to its inputs.
+func outputWidth(n *planNode) int {
+	width := len(n.Output)
+	if width == 0 && setNodes[n.NodeType] {
+		for _, ch := range children(n) {
+			width = max(width, outputWidth(ch))
+		}
+	}
+	return width
+}
+
+// inheritanceAppend tells an Append that only expands one inheritance tree
+// or partitioned table (scans users_1, users_2... with the same outputs)
+// from a set operation.
+func inheritanceAppend(n *planNode) bool {
+	parent, outputs := "", ""
+	for i, ch := range children(n) {
+		m := memberAlias.FindStringSubmatch(strings.ToLower(ch.Alias))
+		if ch.Relation == "" || m == nil {
+			return false
+		}
+		out := strings.ReplaceAll(strings.Join(ch.Output, "\x00"), ch.Alias+".", "")
+		if i == 0 {
+			parent, outputs = m[1], out
+		} else if m[1] != parent || out != outputs {
+			return false
+		}
+	}
+	return parent != ""
 }
 
 func (p *plan) indexSubplan(n *planNode) {
@@ -217,6 +286,9 @@ func (p *plan) exprTainted(expr string) bool {
 }
 
 func (p *plan) refTainted(r guard.Ref) bool {
+	if p.setTainted[r.Qualifier] {
+		return true
+	}
 	if rel, ok := p.rels[r.Qualifier]; ok {
 		return p.relTainted(rel, r.Name)
 	}

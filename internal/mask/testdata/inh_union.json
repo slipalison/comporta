@@ -1,0 +1,115 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Aggregate",
+      "Strategy": "Hashed",
+      "Partial Mode": "Simple",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Startup Cost": 53.19,
+      "Total Cost": 67.05,
+      "Plan Rows": 1386,
+      "Plan Width": 32,
+      "Output": ["users.name"],
+      "Group Key": ["users.name"],
+      "Planned Partitions": 0,
+      "Plans": [
+        {
+          "Node Type": "Append",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 0.00,
+          "Total Cost": 49.72,
+          "Plan Rows": 1386,
+          "Plan Width": 32,
+          "Subplans Removed": 0,
+          "Plans": [
+            {
+              "Node Type": "Append",
+              "Parent Relationship": "Member",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Startup Cost": 0.00,
+              "Total Cost": 21.39,
+              "Plan Rows": 693,
+              "Plan Width": 32,
+              "Subplans Removed": 0,
+              "Plans": [
+                {
+                  "Node Type": "Seq Scan",
+                  "Parent Relationship": "Member",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Relation Name": "users",
+                  "Schema": "public",
+                  "Alias": "users_1",
+                  "Startup Cost": 0.00,
+                  "Total Cost": 1.63,
+                  "Plan Rows": 63,
+                  "Plan Width": 32,
+                  "Output": ["users_1.name"]
+                },
+                {
+                  "Node Type": "Seq Scan",
+                  "Parent Relationship": "Member",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Relation Name": "users_old",
+                  "Schema": "public",
+                  "Alias": "users_2",
+                  "Startup Cost": 0.00,
+                  "Total Cost": 16.30,
+                  "Plan Rows": 630,
+                  "Plan Width": 32,
+                  "Output": ["users_2.name"]
+                }
+              ]
+            },
+            {
+              "Node Type": "Append",
+              "Parent Relationship": "Member",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Startup Cost": 0.00,
+              "Total Cost": 21.39,
+              "Plan Rows": 693,
+              "Plan Width": 32,
+              "Subplans Removed": 0,
+              "Plans": [
+                {
+                  "Node Type": "Seq Scan",
+                  "Parent Relationship": "Member",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Relation Name": "users",
+                  "Schema": "public",
+                  "Alias": "users_4",
+                  "Startup Cost": 0.00,
+                  "Total Cost": 1.63,
+                  "Plan Rows": 63,
+                  "Plan Width": 32,
+                  "Output": ["users_4.cpf"]
+                },
+                {
+                  "Node Type": "Seq Scan",
+                  "Parent Relationship": "Member",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Relation Name": "users_old",
+                  "Schema": "public",
+                  "Alias": "users_5",
+                  "Startup Cost": 0.00,
+                  "Total Cost": 16.30,
+                  "Plan Rows": 630,
+                  "Plan Width": 32,
+                  "Output": ["users_5.cpf"]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

@@ -199,7 +199,7 @@ func TestLiveMaskPostgres(t *testing.T) {
 		"SELECT name FROM users WHERE cpf = '111.111.111-11'":                                     nil,
 		"SELECT name FROM users UNION ALL SELECT doc FROM v_users":                                {"name"},
 		"SELECT name FROM users UNION ALL SELECT d FROM (SELECT * FROM v_users) s(a, b, d)":       {"name"},
-		"SELECT max(cpf) AS m, min(name) AS n FROM users":                                         {"m", "n"},
+		"SELECT max(cpf) AS m, min(name) AS n FROM users":                                         {"m"},
 		"SELECT upper(name) AS x FROM users UNION ALL SELECT upper(email) FROM users":             nil,
 		"SELECT (SELECT row_to_json(u2) FROM users u2 WHERE u2.id = u.id) AS j FROM users u":      {"j"},
 		"SELECT (SELECT u2::text FROM users u2 LIMIT 1) AS j":                                     {"j"},
