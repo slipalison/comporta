@@ -369,7 +369,7 @@ func liveMaskMySQL(t *testing.T, env string, mariadb bool) {
 		"HANDLER users OPEN":                                           "HANDLER is not available",
 		"PREPARE s FROM 'SELECT 1'":                                    "PREPARE is not available",
 		"CALL p()":                                                     "CALL is not available",
-		"SELECT * FROM users INTO OUTFILE '/tmp/u'":                    "outfile is not available",
+		"SELECT * FROM users INTO OUTFILE '/tmp/u'":                    "INTO OUTFILE is not available",
 		"SELECT LOAD_FILE('/etc/hostname')":                            "load_file() is not available",
 	}
 	if !mariadb {
