@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/slipalison/comporta/internal/guard"
 	"github.com/slipalison/comporta/internal/mask"
 	"github.com/slipalison/comporta/internal/model"
@@ -220,4 +222,26 @@ func TestMaskCatalogForgottenAfterWrites(t *testing.T) {
 	storeCatalog(e.pool, fp, &mask.Catalog{}, gen)
 	cat, _ = cachedCatalog(e.pool, fp)
 	failIf(t, cat != nil, "a stale catalog must not be stored")
+}
+
+func TestPgSafeErrors(t *testing.T) {
+	for _, c := range []struct {
+		e    pgconn.PgError
+		safe bool
+	}{
+		{pgconn.PgError{Code: "42601"}, true},
+		{pgconn.PgError{Code: "42601", Detail: "x"}, false},
+		{pgconn.PgError{Code: "42703"}, true},
+		{pgconn.PgError{Code: "42P01", Position: 15}, true},
+		// Regression: cpf::regclass quotes the stored value, without a position.
+		{pgconn.PgError{Code: "42P01"}, false},
+		{pgconn.PgError{Code: "42883"}, false},
+		{pgconn.PgError{Code: "0A000", Position: 3}, false},
+		{pgconn.PgError{Code: "22P02", Position: 3}, false},
+		{pgconn.PgError{Code: "42804"}, false},
+	} {
+		if got := pgSafe(&c.e); got != c.safe {
+			t.Errorf("%+v: safe=%v, want %v", c.e, got, c.safe)
+		}
+	}
 }

@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
-	"strings"
 
 	chproto "github.com/ClickHouse/clickhouse-go/v2/lib/proto"
 	"github.com/go-sql-driver/mysql"
@@ -36,12 +35,23 @@ func (e *HiddenError) Error() string {
 }
 
 // Error codes whose messages only name identifiers or syntax, never values.
+// Each is raised while the statement is parsed and analysed, before any row
+// is read, so it can only quote the statement's own text.
 var (
-	// PostgreSQL: class 42 (syntax, undefined objects), 0A (feature not
-	// supported), query cancelled, read-only transaction.
-	pgSafeStates = []string{"57014", "25006"}
-	mssqlSafe    = []int32{102, 156, 207, 208, 209, 4104, 8120, 3906}
-	mysqlSafe    = []uint16{1054, 1064, 1146, 1052}
+	// PostgreSQL: syntax error, undefined or ambiguous column, grouping
+	// error, invalid column reference, read-only transaction, cancelled.
+	// Not class 42 or 0A as a whole: a cast of a stored value to regclass or
+	// regproc fails with 42P01, 42883 or 0A000 and quotes the value.
+	pgSafeStates = []string{"42601", "42703", "42702", "42803", "42P10", "25006", "57014"}
+	// Undefined table and function are useful to the AI, and safe when the
+	// error points into the statement: parse analysis sets a position, a
+	// cast evaluated on a stored value does not.
+	pgSafeWithPosition = []string{"42P01", "42883"}
+	// SQL Server: syntax (102, 156), invalid or ambiguous column or object
+	// (207, 208, 209, 4104), grouping (8120), read-only database (3906).
+	mssqlSafe = []int32{102, 156, 207, 208, 209, 4104, 8120, 3906}
+	// MySQL: unknown column, syntax, unknown table, ambiguous column.
+	mysqlSafe = []uint16{1054, 1064, 1146, 1052}
 	// SQLite has one code for every logic error, so its parser's messages
 	// are recognised by their text instead.
 	sqliteSafe = regexp.MustCompile(`^SQL logic error: (no such column: |no such table: |ambiguous column name: |near "[^"]*": syntax error)`)
@@ -61,6 +71,18 @@ func hideError(err error) error {
 	return &HiddenError{Code: code}
 }
 
+// pgSafe: a syntax error with a DETAIL could describe more than the
+// statement; the codes in pgSafeWithPosition need a position.
+func pgSafe(pe *pgconn.PgError) bool {
+	switch {
+	case pe.Code == "42601":
+		return pe.Detail == ""
+	case slices.Contains(pgSafeWithPosition, pe.Code):
+		return pe.Position > 0
+	}
+	return slices.Contains(pgSafeStates, pe.Code)
+}
+
 // errorCode extracts the driver's error code and whether the message is
 // safe to show.
 func errorCode(err error) (string, bool) {
@@ -72,8 +94,7 @@ func errorCode(err error) (string, bool) {
 	var ce *chproto.Exception
 	switch {
 	case errors.As(err, &pe):
-		safe := strings.HasPrefix(pe.Code, "42") || strings.HasPrefix(pe.Code, "0A") || slices.Contains(pgSafeStates, pe.Code)
-		return "SQLSTATE " + pe.Code, safe
+		return "SQLSTATE " + pe.Code, pgSafe(pe)
 	case errors.As(err, &me):
 		return "error " + strconv.Itoa(int(me.Number)), slices.Contains(mssqlSafe, me.Number)
 	case errors.As(err, &mye):
