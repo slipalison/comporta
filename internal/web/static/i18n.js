@@ -321,7 +321,7 @@ const en = {
   "clients.token": "<YOUR_TOKEN>",
   "clients.seesTitle": "What the AI sees",
   "clients.sees1": "Tools are built from the active connections. <code>sql_query</code> lists only SQL connections; <code>sql_execute</code> appears only when some SQL connection allows writes; the <code>mongo_*</code> tools list only MongoDB connections.",
-  "clients.sees2": "Each connection comes with its type, dialect, parameter style and <b>description</b>. The description is what makes the AI pick the right connection: say what is in that database.",
+  "clients.sees2": "Each connection comes with its type, dialect, parameter style and <b>description</b>. The description is what makes the AI pick the right connection: say what is in that database. Protected columns are named too, and their values arrive only as <code>masked:…</code> codes.",
   "clients.sees3": "Clients that cache the tool list may need to reconnect after a change here. Permissions, however, are checked on every call.",
 };
 
@@ -640,7 +640,7 @@ const pt = {
   "clients.token": "<SEU_TOKEN>",
   "clients.seesTitle": "O que a IA enxerga",
   "clients.sees1": "As ferramentas são montadas a partir das conexões ativas. <code>sql_query</code> lista só conexões SQL; <code>sql_execute</code> só aparece quando alguma conexão SQL tem escrita liberada; as ferramentas <code>mongo_*</code> listam só conexões MongoDB.",
-  "clients.sees2": "Cada conexão vai com o tipo, o dialeto, o estilo de parâmetro e a <b>descrição</b>. É a descrição que faz a IA escolher a conexão certa: diga o que há naquele banco.",
+  "clients.sees2": "Cada conexão vai com o tipo, o dialeto, o estilo de parâmetro e a <b>descrição</b>. É a descrição que faz a IA escolher a conexão certa: diga o que há naquele banco. As colunas protegidas também são informadas, e os valores delas chegam só como códigos <code>masked:…</code>.",
   "clients.sees3": "Clientes que guardam a lista de ferramentas podem precisar reconectar depois de uma mudança aqui. As permissões, porém, são conferidas a cada chamada.",
 };
 
