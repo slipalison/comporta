@@ -405,6 +405,24 @@ func TestLiveMaskClickHouse(t *testing.T) {
 	})
 }
 
+// Regression: a proxy table that takes its structure from an unmasked table
+// with a column of the same name reads users.cpf; it must be seen at once,
+// not when the cached catalog expires.
+func TestLiveMaskClickHouseNewProxy(t *testing.T) {
+	l := newLiveMask(t, "COMPORTA_TEST_MASK_CLICKHOUSE", model.ClickHouse)
+	l.setup("-DROP TABLE IF EXISTS m2", "-DROP TABLE IF EXISTS orders",
+		"CREATE TABLE orders (id UInt64, name String, cpf String) ENGINE = MergeTree ORDER BY id")
+	t.Cleanup(func() { l.setup("-DROP TABLE IF EXISTS m2", "-DROP TABLE IF EXISTS orders") })
+	l.expectMasked(map[string][]string{"SELECT * FROM users": {"cpf"}})
+	l.expectRefused("sql_execute", map[string]string{
+		"CREATE TABLE m2 AS orders ENGINE = Merge(currentDatabase(), '^(us' || 'ers)$')": "merge() is not available"})
+	// Buffer accepts a computed destination; it reads users.cpf by name.
+	l.expectAllowed("sql_execute", "CREATE TABLE m2 AS orders ENGINE = Buffer(currentDatabase(), 'us' || 'ers', 1, 10, 100, 10000, 1000000, 10000000, 100000000)")
+	l.expectMasked(map[string][]string{"SELECT * FROM m2": {"cpf"}})
+	l.expectRefused("sql_query", map[string]string{"SELECT tuple(*) FROM m2": "a * inside parentheses"})
+	l.expectRefused("sql_execute", map[string]string{"CREATE FUNCTION f_x AS (x) -> x": "CREATE/ALTER FUNCTION"})
+}
+
 func TestLiveMaskOracle(t *testing.T) {
 	l := newLiveMask(t, "COMPORTA_TEST_MASK_ORACLE", model.Oracle)
 	l.setup(
