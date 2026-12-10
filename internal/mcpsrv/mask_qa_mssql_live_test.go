@@ -47,8 +47,8 @@ func TestLiveMaskQASQLServer(t *testing.T) {
 		"SELECT id FROM users WHERE cpf = N'111.222.333-44' AND id IN (SELECT id FROM users)",
 	)
 	t.Run("pseudonyms", func(t *testing.T) {
-		l.checkPseudonyms(t, "SELECT id, cpf FROM users ORDER BY id", "SELECT id, doc FROM v_users")
-		l.checkPseudonyms(t, "SELECT u.id, x.c FROM users u CROSS APPLY (SELECT u.cpf) x(c)", "SELECT id, d2 FROM s_v")
+		l.checkPseudonyms(t, "SELECT id, cpf FROM users ORDER BY id", "SELECT id, doc FROM v_users", 1)
+		l.checkPseudonyms(t, "SELECT u.id, x.c FROM users u CROSS APPLY (SELECT u.cpf) x(c)", "SELECT id, d2 FROM s_v", 1)
 	})
 	t.Run("pseudonym oracle", func(t *testing.T) {
 		if os.Getenv("COMPORTA_QA_RUN_GAPS") == "" {

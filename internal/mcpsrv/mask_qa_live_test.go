@@ -46,6 +46,8 @@ const (
 	qaOK
 	// qaRefused: must be refused (MASKED: or a hidden database error).
 	qaRefused
+	// qaError: any error will do (e.g. the classifier rejects the text).
+	qaError
 )
 
 type qaCase struct {
@@ -149,6 +151,10 @@ func (l *qaLive) run(cases []qaCase) {
 				if isErr && !refused {
 					t.Errorf("%q: unexpected error (not a masking refusal): %s", tc.sql, qaShort(out))
 				}
+			case qaError:
+				if !isErr {
+					t.Errorf("%q: want an error, got %s", tc.sql, qaShort(out))
+				}
 			case qaRefused:
 				if !refused {
 					t.Errorf("%q: want a masking refusal, got isErr=%v %s", tc.sql, isErr, qaShort(out))
@@ -199,15 +205,16 @@ func (l *qaLive) rows(t *testing.T, query string) [][]any {
 }
 
 // checkPseudonyms: same value → same code across statements, distinct values
-// → distinct codes, NULL stays null. byID and again must return (id, value)
-// rows for ids 1..4 of users (4 = the alphanumeric value, 3 = NULL).
-func (l *qaLive) checkPseudonyms(t *testing.T, byID, again string) {
+// → distinct codes, NULL stays null. byID and again must return rows with
+// the id first and the masked value at index col, for ids 1..4 of users
+// (4 = the alphanumeric value, 3 = NULL).
+func (l *qaLive) checkPseudonyms(t *testing.T, byID, again string, col int) {
 	t.Helper()
 	tokens := func(q string) map[string]any {
 		out := map[string]any{}
 		for _, r := range l.rows(t, q) {
-			failIf(t, len(r) < 2, "%s: %v", q, r)
-			out[fmt.Sprint(r[0])] = r[1]
+			failIf(t, len(r) <= col, "%s: %v", q, r)
+			out[fmt.Sprint(r[0])] = r[col]
 		}
 		return out
 	}
