@@ -29,6 +29,7 @@
   <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
   <symbol id="i-db" viewBox="0 0 24 24"><ellipse cx="12" cy="5.5" rx="7.5" ry="2.8"/><path d="M4.5 5.5v13c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8v-13M4.5 12c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8"/></symbol>
   <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 6v12M15 6v12"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 5 6v5.5c0 4.2 2.9 7.9 7 9.5 4.1-1.6 7-5.3 7-9.5V6l-7-3Z"/></symbol>
   <symbol id="i-gate" viewBox="0 0 32 32"><path d="M8 7v18M24 7v18" stroke-width="3"/><path d="M8 12h16M8 17h16" stroke-width="2.5"/><path d="M8 22c2.7-1.6 5.3 1.6 8 0s5.3-1.6 8 0" stroke-width="2"/></symbol>
 </svg>
 
@@ -445,6 +446,22 @@
         </ul>
       </fieldset>
 
+      <!-- Shown only for the types the server says can mask columns
+           (meta.db_types[type].mask). -->
+      <fieldset id="mask-field" aria-describedby="mask-help" hidden>
+        <legend data-i18n="mask.legend">Protected data</legend>
+        <p class="hint" id="mask-help"></p>
+        <div class="mask-row">
+          <ul class="mask-chips" id="mask-chips" data-i18n-attr="aria-label:mask.chipsLabel" aria-label="Protected columns"></ul>
+          <p class="hint" id="mask-none" data-i18n="mask.none">No protected columns</p>
+          <button type="button" class="btn btn-ghost btn-sm" id="mask-more" aria-expanded="false" aria-controls="mask-chips" hidden></button>
+          <button type="button" class="btn btn-sm" id="mask-choose" aria-haspopup="dialog" aria-describedby="c-masks-err">
+            <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span data-i18n="mask.choose">Choose columns…</span>
+          </button>
+        </div>
+        <p class="field-error" id="c-masks-err" hidden></p>
+      </fieldset>
+
       <fieldset>
         <legend data-i18n="form.limits">Limits</legend>
         <div class="field-row">
@@ -471,6 +488,48 @@
     <footer class="dialog-foot">
       <button type="button" class="btn" data-close data-i18n="common.cancel">Cancel</button>
       <button type="submit" class="btn btn-primary" id="save-btn">Save</button>
+    </footer>
+  </form>
+</dialog>
+
+<!-- ===================================================== Column picker -->
+<!-- Opens over the connection form; what is chosen here goes back to the
+     form only with "Use N columns". -->
+<dialog id="dlg-mask" class="dialog dialog-picker" aria-labelledby="pick-title">
+  <form id="pick-form" novalidate>
+    <header class="dialog-head">
+      <h2 id="pick-title" data-i18n="pick.title">Choose protected columns</h2>
+      <button type="button" class="btn btn-icon" data-close data-i18n-attr="aria-label:common.close" aria-label="Close">
+        <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+      </button>
+    </header>
+
+    <div class="dialog-body pick-body">
+      <div class="field">
+        <label for="pick-q" data-i18n="pick.search">Search columns</label>
+        <div class="input-icon">
+          <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+          <input type="search" id="pick-q" autocomplete="off" spellcheck="false" aria-controls="pick-results" aria-describedby="pick-status" data-i18n-attr="placeholder:pick.searchPlaceholder">
+        </div>
+        <output class="hint pick-status" id="pick-status"></output>
+      </div>
+
+      <div id="pick-results" class="pick-results"></div>
+
+      <div class="field">
+        <label for="pick-manual" data-i18n="pick.manual">Add by name</label>
+        <p class="hint" id="pick-manual-hint" data-i18n="pick.manualHint"></p>
+        <div class="input-group">
+          <input type="text" id="pick-manual" class="mono" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="pick-manual-hint pick-manual-err" data-i18n-attr="placeholder:pick.manualPlaceholder">
+          <button type="button" class="btn" id="pick-add" data-i18n="pick.add">Add</button>
+        </div>
+        <p class="field-error" id="pick-manual-err" hidden></p>
+      </div>
+    </div>
+
+    <footer class="dialog-foot">
+      <button type="button" class="btn" data-close data-i18n="common.cancel">Cancel</button>
+      <button type="submit" class="btn btn-primary" id="pick-use"></button>
     </footer>
   </form>
 </dialog>

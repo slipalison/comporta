@@ -503,6 +503,41 @@ textarea.pem { font-size: 0.8125rem; min-height: 120px; white-space: pre; overfl
 .perm.is-locked .perm-text { cursor: default; }
 .perm-fixed { display: inline-flex; align-items: center; gap: var(--s1); color: var(--ok); font-weight: 600; font-size: 0.875rem; }
 
+/* Protected columns: the chips wrap, then the buttons; a short section. */
+.mask-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); }
+.mask-chips { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: var(--s2); }
+.chip.mask-chip { cursor: default; gap: 2px; min-height: 30px; padding-right: 2px; color: var(--text); font: 500 0.8125rem var(--mono); }
+.chip.mask-chip:hover { background: var(--surface); }
+.mask-chip .icon { display: inline; }
+.mask-x {
+  display: inline-grid; place-items: center; width: 26px; height: 26px;
+  border: 0; border-radius: 50%; background: transparent; color: var(--muted); cursor: pointer;
+}
+.mask-x:hover { background: var(--danger-soft); color: var(--danger); }
+.btn[aria-invalid="true"] { border: 2px solid var(--danger); }
+
+/* Column picker: a fixed height, so it does not jump while searching; the
+   list scrolls in the body and the footer stays. */
+.dialog-picker { height: min(760px, calc(100vh - 32px)); }
+.dialog-picker form { height: 100%; }
+.dialog-picker .dialog-body { flex: 1; }
+.pick-body { gap: var(--s4); }
+.pick-status { display: flex; align-items: center; gap: var(--s2); min-height: 1.5em; }
+.pick-status.is-error { color: var(--danger); font-weight: 600; }
+.pick-results { display: grid; gap: var(--s4); }
+.pick-results:empty { display: none; }
+.pick-results[aria-busy="true"] { opacity: .6; }
+fieldset.pick-group { position: relative; gap: 0; border-top: 0; padding-top: 0; }
+.pick-group > legend { margin-bottom: var(--s1); }
+.pick-all { position: absolute; top: -8px; right: 0; }
+.pick-list { list-style: none; margin: 0; padding: 0; }
+.pick-row { display: flex; align-items: center; gap: var(--s3); min-height: var(--target); padding: var(--s1) var(--s2); border-radius: var(--r1); cursor: pointer; }
+.pick-row:hover { background: var(--surface-2); }
+.pick-row input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.pick-name { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: 0.875rem; }
+.pick-name b { font-weight: 650; }
+.pick-type { color: var(--muted); font-family: var(--mono); white-space: nowrap; }
+
 .dialog-confirm { width: min(460px, calc(100vw - 32px)); }
 .dialog-confirm .dialog-body { gap: var(--s3); }
 .dialog-confirm #confirm-body { color: var(--muted); display: grid; gap: var(--s2); }
@@ -596,6 +631,7 @@ textarea.pem { font-size: 0.8125rem; min-height: 120px; white-space: pre; overfl
 
 @media (forced-colors: active) {
   .switch, .chip, .btn { border: 2px solid ButtonText; }
+  .mask-x { border: 1px solid ButtonText; }
   .switch:checked, .chip[aria-pressed="true"] { background: Highlight; }
   .choice-item:has(input:checked) { border: 2px solid Highlight; }
 }
