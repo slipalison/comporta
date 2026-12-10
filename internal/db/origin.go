@@ -73,6 +73,9 @@ func RunMaskedSQL(ctx context.Context, pool *sql.DB, dbType model.DBType, req Ma
 		return nil, nil, err
 	}
 	defer s.close()
+	if err := s.checkLexerSettings(); err != nil {
+		return nil, nil, err
+	}
 	cat, err := s.catalog(req.Policy)
 	if err != nil {
 		return nil, nil, &mask.Refusal{Reason: fmt.Sprintf("the gateway could not read the database's views and routines to check the masked columns (%v). Try again; if it keeps failing, the connection's database user may lack permission to read the catalog.", hideError(err))}

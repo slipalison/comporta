@@ -321,6 +321,9 @@ func (s *Scan) Verb() string {
 	return s.toks[0].text
 }
 
+// Word returns the i-th code token when it is a word (upper case), or "".
+func (s *Scan) Word(i int) string { return s.word(i) }
+
 // Words returns the code words, upper case, and quoted identifiers, as
 // written. String literals and comments are not included.
 func (s *Scan) Words() []string {

@@ -93,12 +93,15 @@ func TestQAStrictDialects(t *testing.T) {
 		{model.MySQL, "SELECT d FROM (TABLE users) t(a, b, d, e)", "a * inside parentheses", ""},
 		{model.MySQL, "SELECT * FROM users UNION ALL TABLE users", "UNION with *", ""},
 		{model.MySQL, "SELECT * FROM v_doc", "v_doc derives from masked", ""},
-		{model.MySQL, `SELECT '\', d FROM (SELECT * FROM users) t(a, b, d, e) -- '`, "a * inside parentheses",
-			"with sql_mode NO_BACKSLASH_ESCAPES (settable by SET SESSION) \\' ends the string on the server, but the scanner always reads it as an escaped quote and hides the rest of the statement in a literal"},
+		// With sql_mode NO_BACKSLASH_ESCAPES the server would end the string
+		// at \' and the scanner would not: SET is refused, and the gateway
+		// refuses to run masked statements when the server's sql_mode has it
+		// (see db.checkLexerSettings).
+		{model.MySQL, "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'", "SET is not available", ""},
+		{model.MySQL, "SELECT * FROM performance_schema.threads", "is not available", ""},
 		{model.MySQL, "SELECT lead_id FROM users NATURAL JOIN leads", "NATURAL JOIN",
 			"NATURAL JOIN filters by every column of the same name (cpf) without naming it: the level-2 refusal of filters is bypassed"},
-		{model.MySQL, "SELECT QUERY_SAMPLE_TEXT FROM performance_schema.events_statements_summary_by_digest", "is not available",
-			"performance_schema statement tables keep other sessions' SQL text with literal values"},
+		{model.MySQL, "SELECT QUERY_SAMPLE_TEXT FROM performance_schema.events_statements_summary_by_digest", "is not available", ""},
 		// MySQL statements that must keep working.
 		{model.MySQL, "SELECT * FROM users", "", ""},
 		{model.MySQL, "SELECT /*+ NO_INDEX(users) */ * FROM users", "", ""},
@@ -134,12 +137,9 @@ func TestQAStrictDialects(t *testing.T) {
 		{model.ClickHouse, "SELECT * FROM remoteSecure('h', db, users)", "remotesecure() is not available", ""},
 		{model.ClickHouse, "SELECT * FROM urlCluster('c', 'http://h/')", "urlcluster() is not available", ""},
 		{model.ClickHouse, "SELECT * FROM dictionary('v_doc')", "v_doc derives from masked", ""},
-		{model.ClickHouse, "SELECT query FROM system.query_log", "query_log is not available",
-			"system.query_log keeps other clients' SQL text with literal values"},
-		{model.ClickHouse, "SELECT last_error_message FROM system.errors", "errors is not available",
-			"system.errors keeps the message of errors the gateway hides"},
-		{model.ClickHouse, "SELECT message FROM system.text_log", "text_log is not available",
-			"system.text_log keeps the message of errors the gateway hides"},
+		{model.ClickHouse, "SELECT query FROM system.query_log", "query_log is not available", ""},
+		{model.ClickHouse, "SELECT last_error_message FROM system.errors", "errors is not available", ""},
+		{model.ClickHouse, "SELECT message FROM system.text_log", "text_log is not available", ""},
 		// ClickHouse statements that must keep working.
 		{model.ClickHouse, "SELECT * FROM numbers(3)", "", ""},
 		{model.ClickHouse, "SELECT * FROM view(SELECT id, name FROM users)", "", ""},
@@ -171,8 +171,7 @@ func TestQAOriginDialect(t *testing.T) {
 		{model.SQLServer, "SELECT [CPF] FROM users", "", ""},
 		{model.SQLServer, "SELECT doc FROM f_users()", "", ""},
 		{model.SQLServer, "SELECT * FROM OPENROWSET('SQLNCLI', 'x', 'SELECT 1')", "openrowset() is not available", ""},
-		{model.SQLServer, "SELECT t.text FROM sys.dm_exec_cached_plans p CROSS APPLY sys.dm_exec_sql_text(p.plan_handle) t", "is not available",
-			"sys.dm_exec_sql_text (and dm_exec_input_buffer, Query Store text) shows other sessions' SQL with literal values"},
+		{model.SQLServer, "SELECT t.text FROM sys.dm_exec_cached_plans p CROSS APPLY sys.dm_exec_sql_text(p.plan_handle) t", "is not available", ""},
 		// Writes that could copy masked values.
 		{model.SQLServer, "INSERT INTO orders (id, note) SELECT id, doc FROM v_users", "cannot name masked columns", ""},
 		{model.SQLServer, "UPDATE orders SET note = (SELECT TOP 1 [CPF] FROM users)", "cannot name masked columns", ""},

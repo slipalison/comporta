@@ -260,3 +260,18 @@ func TestMaskSchemaFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestLexerSettings(t *testing.T) {
+	for db, cases := range map[model.DBType]map[string]bool{
+		model.MySQL:      {"STRICT_TRANS_TABLES,NO_ZERO_DATE": false, "NO_BACKSLASH_ESCAPES": true, "REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE": true},
+		model.Postgres:   {"on": false, "off": true},
+		model.SQLServer:  {"1": false, "0": true},
+		model.ClickHouse: {"clickhouse": false, "prql": true, "kusto": true},
+	} {
+		for v, bad := range cases {
+			if got := lexerSettings[db].bad(v) != ""; got != bad {
+				t.Errorf("%s %q: bad=%v, want %v", db, v, got, bad)
+			}
+		}
+	}
+}

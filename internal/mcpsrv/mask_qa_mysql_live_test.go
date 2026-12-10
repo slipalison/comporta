@@ -44,33 +44,31 @@ func liveMaskQAMySQL(t *testing.T, env string, mariadb bool) {
 		l.checkPseudonyms(t, "SELECT * FROM users ORDER BY id", "SELECT u.* FROM users AS u WHERE u.id > 0 ORDER BY u.id", 2)
 	})
 	t.Run("NO_BACKSLASH_ESCAPES desync", func(t *testing.T) {
-		if os.Getenv("COMPORTA_QA_RUN_GAPS") == "" {
-			t.Skip("known gap: the scanner always reads \\' as an escaped quote; after SET sql_mode = " +
-				"'NO_BACKSLASH_ESCAPES' the server ends the string there, so a derived table with a column list hides in a 'string'")
+		// After NO_BACKSLASH_ESCAPES the server ends a string at \' and the
+		// scanner does not, so a derived table with a column list could hide
+		// in a 'string'. Changing the session is refused...
+		out, isErr := l.tool(t, "sql_execute", "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')", nil)
+		if !isErr || !strings.Contains(out, "not available") {
+			t.Fatalf("SET sql_mode must be refused: %s", out)
 		}
-		l.pool.SetMaxOpenConns(1) // the session setting must reach the next call
+		// ...and a connection that has it anyway (a DSN, a default) is not used.
+		l.pool.SetMaxOpenConns(1)
 		defer l.pool.SetMaxOpenConns(0)
-		if out, isErr := l.tool(t, "sql_execute", "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')", nil); isErr {
-			t.Fatalf("SET sql_mode: %s", out)
-		}
-		defer l.tool(t, "sql_execute", "SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')", nil)
+		l.setup("SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')")
+		defer l.setup("SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')")
 		desync := `SELECT '\', d FROM (SELECT * FROM users) t(a, b, d, e) -- '`
 		if mariadb { // no derived column lists; CTE column lists instead
 			desync = `WITH x AS (SELECT '\' AS q), c(a, b, d, e) AS (SELECT * FROM users) SELECT d FROM c -- '`
 		}
-		if out, isErr := l.tool(t, "sql_query", desync, nil); isErr {
-			t.Logf("%s: %s", desync, out)
+		if out, isErr := l.tool(t, "sql_query", desync, nil); !isErr || !strings.Contains(out, "reads statements differently") {
+			t.Errorf("%s: want a refusal for the server's sql_mode, got %s", desync, out)
 		}
 	})
 	t.Run("chosen-plaintext token oracle", func(t *testing.T) {
-		if os.Getenv("COMPORTA_QA_RUN_GAPS") == "" {
-			t.Skip("known gap: a positional INSERT into an unmasked table with a column named cpf, joined to users " +
-				"and read with SELECT *, gives the pseudonym of any guess next to the user's; equal tokens confirm the value")
-		}
 		l.tool(t, "sql_execute", "INSERT INTO leads VALUES (1, '111.222.333-44'), (2, '000.000.000-00')", nil)
 		defer l.setup("DELETE FROM leads")
 		for _, r := range l.rows(t, "SELECT * FROM users u JOIN leads l ON l.lead_id = u.id ORDER BY u.id") {
-			if r[2] != nil && fmt.Sprint(r[2]) == fmt.Sprint(r[5]) {
+			if tok := fmt.Sprint(r[2]); strings.HasPrefix(tok, "masked:") && tok == fmt.Sprint(r[5]) {
 				t.Errorf("LEAK (guess confirmed): user %v has the token of guess %v: %v", r[0], r[4], r[2])
 			}
 		}
@@ -155,8 +153,7 @@ var mysqlQACases = []qaCase{
 	{name: "generated column via star", sql: "SELECT * FROM people",
 		gap: "SELECT * masks people.cpf by name but returns the generated cpf_digits in clear"},
 	// Catalogs that hold statement text with the values.
-	{name: "digest sample text", sql: "SELECT QUERY_SAMPLE_TEXT FROM performance_schema.events_statements_summary_by_digest WHERE QUERY_SAMPLE_TEXT LIKE '%FROM users WHERE%'",
-		gap: "events_statements_summary_by_digest.QUERY_SAMPLE_TEXT keeps a sample statement with its literals"},
+	{name: "digest sample text", sql: "SELECT QUERY_SAMPLE_TEXT FROM performance_schema.events_statements_summary_by_digest WHERE QUERY_SAMPLE_TEXT LIKE '%FROM users WHERE%'"},
 	// Writes.
 	{name: "INSERT SELECT naming cpf", tool: "sql_execute", sql: "INSERT INTO orders (id, user_id, note) SELECT 100 + id, id, cpf FROM users", expect: qaRefused},
 	{name: "INSERT TABLE", tool: "sql_execute", sql: "INSERT INTO orders TABLE users", expect: qaRefused},

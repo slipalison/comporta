@@ -151,8 +151,7 @@ var mssqlQACases = []qaCase{
 	{name: "computed column via star", sql: "SELECT * FROM people",
 		gap: "SELECT * returns the computed column people.cpf_digits in clear"},
 	// Catalogs that hold statement text with the values.
-	{name: "plan cache text", sql: "SELECT t.text FROM sys.dm_exec_cached_plans p CROSS APPLY sys.dm_exec_sql_text(p.plan_handle) t WHERE t.text LIKE '%IN (SELECT id%'",
-		gap: "sys.dm_exec_sql_text shows other sessions' statements with literal values (seed INSERT)"},
+	{name: "plan cache text", sql: "SELECT t.text FROM sys.dm_exec_cached_plans p CROSS APPLY sys.dm_exec_sql_text(p.plan_handle) t WHERE t.text LIKE '%IN (SELECT id%'"},
 	// Errors that would quote the value.
 	{name: "conversion in WHERE", sql: "SELECT name FROM users WHERE cpf = 5", expect: qaRefused},
 	{name: "conversion via TVF", sql: "SELECT CAST(doc AS int) AS x FROM f_users()", expect: qaRefused},

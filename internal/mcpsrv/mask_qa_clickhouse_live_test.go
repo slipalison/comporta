@@ -142,8 +142,7 @@ var clickhouseQACases = []qaCase{
 		gap: "an ALIAS column (reverse(cpf)) has another name: it comes back in clear"},
 	{name: "star with materialized columns", sql: "SELECT * FROM people SETTINGS asterisk_include_materialized_columns = 1"},
 	// System tables that keep statement text or error messages.
-	{name: "query_log", sql: "SELECT query FROM system.query_log WHERE query ILIKE '%FROM users WHERE%' LIMIT 5",
-		gap: "system.query_log holds other clients' statements with literal values"},
+	{name: "query_log", sql: "SELECT query FROM system.query_log WHERE query ILIKE '%FROM users WHERE%' LIMIT 5"},
 	// Errors that would quote the value.
 	{name: "cast error", sql: "SELECT toInt64(name) FROM users", expect: qaRefused},
 	{name: "cast error in WHERE", sql: "SELECT * FROM users WHERE toDate(email) > '2020-01-01'", expect: qaRefused},

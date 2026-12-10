@@ -55,6 +55,42 @@ var deniedVerbs = map[string]bool{
 	"LOAD": true, "BULK": true, "ATTACH": true,
 }
 
+// Statements that change the session's state. On a connection with masked
+// columns they are refused: pooled connections keep that state across
+// calls, and some of it changes how the server reads the next statement
+// (MySQL's sql_mode NO_BACKSLASH_ESCAPES, PostgreSQL's
+// standard_conforming_strings, SQL Server's QUOTED_IDENTIFIER), which
+// would hide part of it from the gateway.
+var sessionVerbs = map[string]bool{"SET": true, "RESET": true, "USE": true, "DISCARD": true, "SETUSER": true, "REVERT": true}
+
+// Functions that change session settings.
+var sessionCalls = map[model.DBType][]string{model.Postgres: {"set_config"}}
+
+// Views and functions that show the text of statements other sessions ran,
+// with the values they wrote (or plans and logs holding them): refused on a
+// connection with masked columns. statementTextNames are matched as words;
+// statementTextQualified, too generic to match alone, only after their
+// schema (system.errors, performance_schema.threads).
+var statementTextNames = map[model.DBType][]string{
+	model.Postgres: {"pg_stat_activity", "pg_stat_statements*", "pg_stat_get_activity", "pg_stat_get_backend_activity"},
+	model.SQLServer: {"dm_exec_sql_text", "dm_exec_input_buffer", "dm_exec_query_plan*", "dm_exec_text_query_plan",
+		"dm_exec_query_statistics_xml", "dm_exec_requests", "dm_exec_sessions", "query_store_query_text", "query_store_plan",
+		"fn_get_sql", "syscacheobjects", "dm_xe_session_targets", "fn_xe_*", "fn_trace_gettable", "fn_get_audit_file*",
+		"fn_dblog", "fn_dump_dblog", "dm_db_page_info"},
+	model.MySQL: {"events_statements_*", "prepared_statements_instances", "user_variables_by_thread", "processlist",
+		"x$processlist", "general_log", "slow_log", "statement_analysis", "x$statement_analysis", "statements_with_*",
+		"x$statements_with_*", "binlog", "relaylog"},
+	model.Oracle: {"v$sql*", "gv$sql*", "v$session*", "gv$session*", "v$open_cursor", "gv$open_cursor", "dba_hist_sql*",
+		"cdb_hist_sql*", "v$logmnr*", "gv$logmnr*", "*_audit_trail"},
+}
+
+var statementTextQualified = map[model.DBType]map[string][]string{
+	model.MySQL: {"performance_schema": {"threads"}, "sys": {"session", "x$session"}},
+	model.ClickHouse: {"system": {"query_log", "query_thread_log", "query_views_log", "text_log", "errors", "error_log",
+		"processes", "session_log", "asynchronous_insert_log", "asynchronous_inserts", "query_cache",
+		"opentelemetry_span_log", "mutations", "crash_log"}},
+}
+
 // Words that write a result to a server file, unmasked, on every engine
 // (SELECT ... INTO OUTFILE / DUMPFILE).
 var fileWords = []string{"outfile", "dumpfile"}
@@ -230,6 +266,12 @@ func (c *Catalog) Check(an guard.Analysis, st *Statement) error {
 }
 
 func (c *Catalog) checkDenied(st *Statement) error {
+	if r := c.checkSession(st); r != nil {
+		return r
+	}
+	if r := c.checkStatementText(st); r != nil {
+		return r
+	}
 	if v := st.Scan.Verb(); deniedVerbs[v] {
 		return refuse("%s is not available on a connection with masked columns: it runs code or reads results that are not in the command (procedures, dynamic SQL, prepared statements, cursors), which the gateway cannot check. Write the query itself.", v)
 	}
@@ -246,9 +288,44 @@ func (c *Catalog) checkDenied(st *Statement) error {
 	return c.checkDeniedWords(st)
 }
 
+func (c *Catalog) checkSession(st *Statement) error {
+	sc := st.Scan
+	v := sc.Verb()
+	if !sessionVerbs[v] && (v != "ALTER" || sc.Word(1) != "SESSION") {
+		for _, fn := range sc.Calls() {
+			if matchAny(sessionCalls[c.DB], fn) {
+				return refuse("%s() is not available on a connection with masked columns: session settings outlive the call on a pooled connection and can change how later statements are read.", fn)
+			}
+		}
+		return nil
+	}
+	if v == "ALTER" {
+		v = "ALTER SESSION"
+	}
+	return refuse("%s is not available on a connection with masked columns: session settings outlive the call on a pooled connection and can change how later statements are read. Write the query without it.", v)
+}
+
+func (c *Catalog) checkStatementText(st *Statement) error {
+	const why = "%s is not available on a connection with masked columns: it shows statements other sessions ran, with the values they wrote."
+	for _, w := range st.Scan.Words() {
+		if lw := guard.Fold(w); matchAny(statementTextNames[c.DB], lw) {
+			return refuse(why, lw)
+		}
+	}
+	if c.DB == model.MySQL && st.Scan.HasSequence("INNODB", "STATUS") {
+		return refuse(why, "SHOW ENGINE INNODB STATUS")
+	}
+	for _, r := range st.Scan.Refs() {
+		if matchAny(statementTextQualified[c.DB][r.Qualifier], r.Name) {
+			return refuse(why, r.Qualifier+"."+r.Name)
+		}
+	}
+	return nil
+}
+
 func (c *Catalog) checkDeniedWords(st *Statement) error {
 	for _, w := range st.Scan.Words() {
-		lw := strings.ToLower(w)
+		lw := guard.Fold(w)
 		if matchAny(deniedNames[c.DB], lw) {
 			return refuse("%s is not available on a connection with masked columns: it runs SQL given as text or holds sample values of columns (statistics, histograms, index contents).", lw)
 		}

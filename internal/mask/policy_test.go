@@ -271,6 +271,24 @@ func TestCheckOriginAndWrites(t *testing.T) {
 		{model.MySQL, "LOAD DATA INFILE '/tmp/u' INTO TABLE orders", "LOAD is not available"},
 		{model.SQLServer, "BULK INSERT orders FROM '/tmp/u'", "BULK is not available"},
 		{model.Postgres, "SELECT pg_read_file('/tmp/u')", "pg_read_file() is not available"},
+		// Regression: session state outlives the call on a pooled connection
+		// and can change how the server reads later statements.
+		{model.MySQL, "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'", "SET is not available"},
+		{model.Postgres, "SET standard_conforming_strings = off", "SET is not available"},
+		{model.Postgres, "SELECT set_config('standard_conforming_strings', 'off', false)", "set_config() is not available"},
+		{model.SQLServer, "SET QUOTED_IDENTIFIER OFF", "SET is not available"},
+		{model.Oracle, "ALTER SESSION SET CURRENT_SCHEMA = other", "ALTER SESSION is not available"},
+		{model.ClickHouse, "SET dialect = 'prql'", "SET is not available"},
+		{model.MySQL, "USE other", "USE is not available"},
+		{model.Postgres, "UPDATE orders SET note = 'x'", ""},
+		// Regression: other sessions' statements, with the values they wrote.
+		{model.Postgres, "SELECT query FROM pg_stat_activity", "pg_stat_activity is not available"},
+		{model.SQLServer, "SELECT t.text FROM sys.dm_exec_requests r CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t", "is not available"},
+		{model.MySQL, "SELECT SQL_TEXT FROM performance_schema.events_statements_history", "events_statements_history is not available"},
+		{model.MySQL, "SHOW ENGINE INNODB STATUS", "is not available"},
+		{model.ClickHouse, "SELECT query FROM system.query_log", "system.query_log is not available"},
+		{model.ClickHouse, "SELECT errors FROM orders", ""},
+		{model.Oracle, "SELECT sql_fulltext FROM v$sql", "v$sql is not available"},
 		// Regression: a positional INSERT writes a chosen value into cpf, whose
 		// token read back would be that of a stored value.
 		{model.Postgres, "INSERT INTO users VALUES (9, 'x', '1990-01-01')", "without a column list"},
