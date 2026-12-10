@@ -23,7 +23,6 @@ type MaskedSQL struct {
 // describe, the plan and the statement run on the same connection, so they
 // see the same session (search_path, temporary tables).
 type session struct {
-	ctx    context.Context
 	pool   *sql.DB
 	conn   *sql.Conn
 	dbType model.DBType
@@ -35,7 +34,7 @@ func newSession(ctx context.Context, pool *sql.DB, dbType model.DBType) (*sessio
 	if err != nil {
 		return nil, err
 	}
-	s := &session{ctx: ctx, pool: pool, conn: conn, dbType: dbType}
+	s := &session{pool: pool, conn: conn, dbType: dbType}
 	if dbType == model.Postgres {
 		s.oids = oidCacheFor(pool)
 	}
@@ -46,14 +45,14 @@ func (s *session) close() { _ = s.conn.Close() }
 
 // describe returns the origin of each result column without running the
 // statement.
-func (s *session) describe(query string, args []any) ([]mask.Origin, error) {
+func (s *session) describe(ctx context.Context, query string, args []any) ([]mask.Origin, error) {
 	switch s.dbType {
 	case model.Postgres:
-		return s.pgDescribe(query)
+		return s.pgDescribe(ctx, query)
 	case model.SQLServer:
-		return s.mssqlDescribe(query, args)
+		return s.mssqlDescribe(ctx, query, args)
 	case model.SQLite:
-		return s.sqliteDescribe(query)
+		return s.sqliteDescribe(ctx, query)
 	}
 	return nil, fmt.Errorf("%s cannot describe result columns", s.dbType)
 }
@@ -73,10 +72,10 @@ func RunMaskedSQL(ctx context.Context, pool *sql.DB, dbType model.DBType, req Ma
 		return nil, nil, err
 	}
 	defer s.close()
-	if err := s.checkLexerSettings(); err != nil {
+	if err := s.checkLexerSettings(ctx); err != nil {
 		return nil, nil, err
 	}
-	cat, err := s.catalog(req.Policy)
+	cat, err := s.catalog(ctx, req.Policy)
 	if err != nil {
 		return nil, nil, &mask.Refusal{Reason: fmt.Sprintf("the gateway could not read the database's views and routines to check the masked columns (%v). Try again; if it keeps failing, the connection's database user may lack permission to read the catalog.", hideError(err))}
 	}
@@ -86,7 +85,7 @@ func RunMaskedSQL(ctx context.Context, pool *sql.DB, dbType model.DBType, req Ma
 	}
 	var pre []mask.Family
 	if st.Touches() {
-		if pre, err = s.preflight(cat, st, req); err != nil {
+		if pre, err = s.preflight(ctx, cat, st, req); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -106,25 +105,25 @@ func RunMaskedSQL(ctx context.Context, pool *sql.DB, dbType model.DBType, req Ma
 
 // preflight describes the statement before it runs (origin engines only)
 // and returns how to mask each result column, or nil when it returns none.
-func (s *session) preflight(cat *mask.Catalog, st *mask.Statement, req MaskedSQL) ([]mask.Family, error) {
+func (s *session) preflight(ctx context.Context, cat *mask.Catalog, st *mask.Statement, req MaskedSQL) ([]mask.Family, error) {
 	if cat.Strict() {
 		return nil, nil
 	}
 	if req.Write && s.dbType == model.Postgres && len(st.Cites) > 0 {
-		if err := s.checkPgWrite(cat, st, req); err != nil {
+		if err := s.checkPgWrite(ctx, cat, st, req); err != nil {
 			return nil, err
 		}
 	}
 	if req.Write && !req.ReturnsRows {
 		return nil, nil
 	}
-	origins, err := s.describe(req.Query, req.Args)
+	origins, err := s.describe(ctx, req.Query, req.Args)
 	if err != nil {
 		return nil, &mask.Refusal{Reason: fmt.Sprintf("the database could not describe this command, so the gateway cannot tell where its result columns come from, and it reads masked columns. Fix the command and try again (database said: %v).", hideError(err))}
 	}
 	d := cat.Decide(st, origins)
 	if len(d.Explain) > 0 {
-		tainted := s.planTaint(cat, st, req, d.Explain)
+		tainted := s.planTaint(ctx, cat, st, req, d.Explain)
 		for k, i := range d.Explain {
 			d.Masked[i] = d.Masked[i] || tainted[k]
 		}
@@ -134,7 +133,7 @@ func (s *session) preflight(cat *mask.Catalog, st *mask.Statement, req MaskedSQL
 
 // planTaint decides PostgreSQL columns without origin from the plan. If the
 // plan cannot be read, the columns are masked.
-func (s *session) planTaint(cat *mask.Catalog, st *mask.Statement, req MaskedSQL, cols []int) []bool {
+func (s *session) planTaint(ctx context.Context, cat *mask.Catalog, st *mask.Statement, req MaskedSQL, cols []int) []bool {
 	all := func() []bool {
 		out := make([]bool, len(cols))
 		for i := range out {
@@ -142,7 +141,7 @@ func (s *session) planTaint(cat *mask.Catalog, st *mask.Statement, req MaskedSQL
 		}
 		return out
 	}
-	plan, err := s.pgExplain(req.Query, len(req.Args))
+	plan, err := s.pgExplain(ctx, req.Query, len(req.Args))
 	if err != nil {
 		return all()
 	}
@@ -155,8 +154,8 @@ func (s *session) planTaint(cat *mask.Catalog, st *mask.Statement, req MaskedSQL
 
 // checkPgWrite refuses a PostgreSQL write whose plan computes something
 // from masked data it could store elsewhere (row_to_json(u), u::text, ...).
-func (s *session) checkPgWrite(cat *mask.Catalog, st *mask.Statement, req MaskedSQL) error {
-	plan, err := s.pgExplain(req.Query, len(req.Args))
+func (s *session) checkPgWrite(ctx context.Context, cat *mask.Catalog, st *mask.Statement, req MaskedSQL) error {
+	plan, err := s.pgExplain(ctx, req.Query, len(req.Args))
 	if err == nil {
 		var tainted bool
 		if tainted, err = cat.PlanWriteTaint(plan, st); err == nil && !tainted {

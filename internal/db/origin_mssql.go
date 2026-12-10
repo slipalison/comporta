@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -16,8 +17,8 @@ const mssqlDescribeQuery = `EXEC sp_describe_first_result_set @tsql = @p1, @para
 
 // mssqlDescribe returns the origin of each visible result column; browse
 // mode adds hidden key columns, which are skipped.
-func (s *session) mssqlDescribe(query string, args []any) ([]mask.Origin, error) {
-	rows, err := s.conn.QueryContext(s.ctx, mssqlDescribeQuery, query, mssqlParamDecl(args))
+func (s *session) mssqlDescribe(ctx context.Context, query string, args []any) ([]mask.Origin, error) {
+	rows, err := s.conn.QueryContext(ctx, mssqlDescribeQuery, query, mssqlParamDecl(args))
 	if err != nil {
 		return nil, err
 	}
