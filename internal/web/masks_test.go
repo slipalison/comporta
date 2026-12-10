@@ -166,6 +166,7 @@ type columnsBody struct {
 	Supported bool           `json:"supported"`
 	Columns   []db.ColumnRef `json:"columns"`
 	Truncated bool           `json:"truncated"`
+	Missing   *[]model.Mask  `json:"missing"`
 	Error     string         `json:"error"`
 	Code      string         `json:"code"`
 	Field     string         `json:"field"`
@@ -190,10 +191,21 @@ func TestColumnsEndpoint(t *testing.T) {
 	res = decodeBody[columnsBody](t, e.do(t, http.MethodPost, "/api/columns", `{"id":`+itoa(created.ID)+`,"type":"sqlite","q":"desc"}`))
 	failIf(t, !res.OK || len(res.Columns) != 1 || res.Columns[0].Field != "description" || res.Columns[0].Suggested, "by id: %+v", res)
 
-	// A type that cannot mask: no connection is made.
-	raw := e.do(t, http.MethodPost, "/api/columns", `{"type":"redis","dsn":"redis://127.0.0.1:1/0"}`)
+	// Masks in the body: those matching no column come back, whatever q.
+	raw := e.do(t, http.MethodPost, "/api/columns", `{"type":"sqlite","dsn":"`+e.target+`","q":"name",`+
+		`"masks":[{"object":"USERS","field":"cpf"},{"object":"main.users","field":"rg"},{"object":"t","field":"id"}]}`)
 	res = decodeBody[columnsBody](t, raw)
-	failIf(t, !res.OK || res.Supported || res.Columns == nil || len(res.Columns) != 0 || !strings.Contains(raw.Body.String(), `"columns":[]`), "redis: %s", raw.Body.String())
+	failIf(t, !res.OK || len(res.Columns) != 1 || res.Missing == nil || len(*res.Missing) != 1 || (*res.Missing)[0] != (model.Mask{Object: "main.users", Field: "rg"}),
+		"missing: %s", raw.Body.String())
+	raw = e.do(t, http.MethodPost, "/api/columns", `{"type":"sqlite","dsn":"`+e.target+`","masks":[]}`)
+	failIf(t, !strings.Contains(raw.Body.String(), `"missing":[]`), "none missing: %s", raw.Body.String())
+	raw = e.do(t, http.MethodPost, "/api/columns", `{"type":"sqlite","dsn":"`+e.target+`"}`)
+	failIf(t, strings.Contains(raw.Body.String(), `"missing"`), "not asked: %s", raw.Body.String())
+
+	// A type that cannot mask: no connection is made.
+	raw = e.do(t, http.MethodPost, "/api/columns", `{"type":"redis","dsn":"redis://127.0.0.1:1/0","masks":[{"object":"a","field":"b"}]}`)
+	res = decodeBody[columnsBody](t, raw)
+	failIf(t, !res.OK || res.Supported || res.Columns == nil || len(res.Columns) != 0 || !strings.Contains(raw.Body.String(), `"columns":[]`) || res.Missing != nil, "redis: %s", raw.Body.String())
 
 	// Failures answer like a failed test.
 	res = decodeBody[columnsBody](t, e.do(t, http.MethodPost, "/api/columns", `{"type":"sqlite","dsn":"`+e.st.Path+`"}`))

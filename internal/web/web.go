@@ -742,6 +742,9 @@ type probeInput struct {
 	Auth     *string     `json:"auth"`
 	Entra    *entraInput `json:"entra"`
 	Q        string      `json:"q"`
+	// Masks, for /api/columns: the masks in the form, to report those that
+	// match no column of the database.
+	Masks []model.Mask `json:"masks"`
 }
 
 // probe is a connection resolved from the form, to test it or read its
@@ -841,12 +844,15 @@ const (
 )
 
 // columnsResponse is the answer of /api/columns. Supported is false for a
-// type that cannot mask (and then Columns is empty).
+// type that cannot mask (and then Columns is empty). Missing is there only
+// when the body had masks and the whole catalog was read: the masks that
+// match no column.
 type columnsResponse struct {
 	OK        bool           `json:"ok"`
 	Supported bool           `json:"supported"`
 	Columns   []db.ColumnRef `json:"columns"`
 	Truncated bool           `json:"truncated"`
+	Missing   *[]model.Mask  `json:"missing,omitempty"`
 }
 
 // listColumns lists the columns of the connection the form describes, for
@@ -867,13 +873,13 @@ func (s *Server) listColumns(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), columnsTimeout)
 	defer cancel()
-	list, err := s.reg.ListColumns(ctx, p.c, in.Q, columnsLimit)
+	list, err := s.reg.ListColumns(ctx, p.c, db.ColumnQuery{Q: in.Q, Limit: columnsLimit, Masks: in.Masks})
 	s.auditSavedSecret(r, p, "connection.columns_saved_entra_secret", "listed the columns of", err)
 	if err != nil {
 		testFailed(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, columnsResponse{OK: true, Supported: true, Columns: list.Columns, Truncated: list.Truncated})
+	writeJSON(w, http.StatusOK, columnsResponse{OK: true, Supported: true, Columns: list.Columns, Truncated: list.Truncated, Missing: list.Missing})
 }
 
 // testFailed answers a connection test that failed. A validation error
