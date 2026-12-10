@@ -66,6 +66,8 @@ type token struct {
 	// unicode marks a PostgreSQL U&'...' or U&"..." whose \XXXX escapes
 	// are decoded later (they may be followed by UESCAPE).
 	unicode bool
+	// pos is where the token starts in the statement.
+	pos int
 	// raw is the content with the backslashes of escapes only dropped
 	// (\x66 as x66), when that differs from text: names are looked for in
 	// both, in case the server decodes an escape differently.
@@ -270,7 +272,9 @@ func lexAll(dbType model.DBType, s string) ([]token, error) {
 			return nil, err
 		}
 		if tok != nil {
-			toks = append(toks, *tok)
+			t := *tok
+			t.pos = i
+			toks = append(toks, t)
 		}
 		i = next
 	}

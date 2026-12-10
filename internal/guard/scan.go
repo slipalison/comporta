@@ -457,6 +457,56 @@ func (s *Scan) span(from, to int) string {
 	return b.String()
 }
 
+// ViewQuery returns the query of a CREATE [OR REPLACE] [TEMP] [MATERIALIZED]
+// VIEW statement, the text after its AS (without a trailing WITH CHECK
+// OPTION or WITH [NO] DATA), or "" for any other statement. query must be
+// the text the scan was made from.
+func (s *Scan) ViewQuery(query string) string {
+	view := s.viewWord()
+	if view < 0 {
+		return ""
+	}
+	start, end, depth := -1, len(query), 0
+	for i := view + 1; i < len(s.toks); i++ {
+		switch s.kind(i) {
+		case tkLParen, tkLBracket:
+			depth++
+		case tkRParen, tkRBracket:
+			depth--
+		case tkWord:
+			switch {
+			case depth == 0 && start < 0 && s.toks[i].text == "AS" && i+1 < len(s.toks):
+				start = s.toks[i+1].pos
+			case depth == 0 && start >= 0 && s.toks[i].text == "WITH" && viewTrailer(s.word(i+1)):
+				end = s.toks[i].pos
+			}
+		}
+	}
+	if start < 0 || start >= end {
+		return ""
+	}
+	return strings.TrimSpace(query[start:end])
+}
+
+// viewWord is the index of VIEW in CREATE [OR REPLACE] [TEMP] [MATERIALIZED]
+// VIEW, or -1.
+func (s *Scan) viewWord() int {
+	if s.Verb() != "CREATE" {
+		return -1
+	}
+	for i := 1; i < len(s.toks) && i < 6 && s.kind(i) == tkWord; i++ {
+		if s.toks[i].text == "VIEW" {
+			return i
+		}
+	}
+	return -1
+}
+
+// viewTrailer: the word after WITH that starts a view's trailing clause.
+func viewTrailer(w string) bool {
+	return w == "CHECK" || w == "CASCADED" || w == "LOCAL" || w == "NO" || w == "DATA"
+}
+
 // Word returns the i-th code token when it is a word (upper case), or "".
 func (s *Scan) Word(i int) string { return s.word(i) }
 

@@ -186,6 +186,21 @@ func TestScanRemoteName(t *testing.T) {
 	}
 }
 
+func TestScanViewQuery(t *testing.T) {
+	for q, want := range map[string]string{
+		"CREATE VIEW n2 AS SELECT id, name FROM users":                                          "SELECT id, name FROM users",
+		"CREATE OR REPLACE TEMP VIEW v (a, b) AS SELECT 1, 2 WITH CASCADED CHECK OPTION":        "SELECT 1, 2",
+		"CREATE VIEW v WITH (security_barrier) AS /* x */ WITH c AS (SELECT 1) SELECT * FROM c": "WITH c AS (SELECT 1) SELECT * FROM c",
+		"CREATE MATERIALIZED VIEW m AS SELECT name FROM users WITH NO DATA":                     "SELECT name FROM users",
+		"CREATE TABLE t AS SELECT 1":                                                            "",
+		"SELECT 1 AS x":                                                                         "",
+	} {
+		if got := mustScan(t, model.Postgres, q).ViewQuery(q); got != want {
+			t.Errorf("%s: %q, want %q", q, got, want)
+		}
+	}
+}
+
 func TestScanCallArgs(t *testing.T) {
 	s := mustScan(t, model.ClickHouse, "SELECT dictGet('db.d', 'a', 1), joinGet(db.`j`, 'b', 2), dictGet(concat('d_', 'u'), 'c', 3), dictHas('d')")
 	want := []Call{{"dictget", "db.d"}, {"joinget", "DB.j"}, {"dictget", ""}, {"concat", "d_"}, {"dicthas", "d"}}
