@@ -301,15 +301,17 @@ function connCard(c) {
   </li>`;
 }
 
-// maskBadge says how many columns of a connection the AI sees only as codes;
-// its tooltip lists them. Nothing when there are none.
+// maskBadge says how many columns of a connection the AI sees only as codes.
+// The list is in the tooltip and, for keyboards, touch and screen readers,
+// in visually hidden text. Nothing when there are none.
 const MASK_TITLE_MAX = 15;
 function maskBadge(masks) {
   if (!masks?.length) return "";
   const names = masks.map(maskLabel).sort(byLabel);
   const rest = names.length - MASK_TITLE_MAX;
-  const list = names.slice(0, MASK_TITLE_MAX).join("\n") + (rest > 0 ? `\n${t("mask.more", { n: rest })}` : "");
-  return `<span class="badge badge-auth" title="${esc(t("mask.badgeTitle", { list }))}">${icon("shield")}${esc(t("mask.badge", { n: masks.length }))}</span>`;
+  const shown = names.slice(0, MASK_TITLE_MAX);
+  if (rest > 0) shown.push(t("mask.more", { n: rest }));
+  return `<span class="badge badge-mask" title="${esc(t("mask.badgeTitle", { list: shown.join("\n") }))}">${icon("shield")}${esc(t("mask.badge", { n: masks.length }))}<span class="sr-only">${esc(t("mask.badgeList", { list: shown.join(", ") }))}</span></span>`;
 }
 
 // ----------------------------------------------------- connection filters
@@ -796,7 +798,7 @@ function setMasks(list) {
 
 function maskChip(m, i) {
   const name = maskLabel(m);
-  return `<li class="chip mask-chip"><span><span class="muted">${esc(m.object)}.</span>${esc(m.field)}</span><button type="button" class="mask-x" data-i="${i}" aria-label="${esc(t("mask.remove", { col: name }))}" title="${esc(t("mask.remove", { col: name }))}">${icon("close")}</button></li>`;
+  return `<li class="chip mask-chip" title="${esc(name)}"><span class="mask-name"><span class="mask-obj">${esc(m.object)}.</span><span>${esc(m.field)}</span></span><button type="button" class="mask-x" data-i="${i}" aria-label="${esc(t("mask.remove", { col: name }))}" title="${esc(t("mask.remove", { col: name }))}">${icon("close")}</button></li>`;
 }
 
 function renderMasks() {
@@ -807,16 +809,28 @@ function renderMasks() {
   const open = maskOpen();
   maskChips.innerHTML = (open ? state.masks : state.masks.slice(0, shown)).map(maskChip).join("");
   maskChips.hidden = n === 0;
-  $("#mask-none").hidden = n > 0;
   maskMore.hidden = rest <= 0;
   maskMore.textContent = open ? t("mask.less") : t("mask.more", { n: rest });
+  if (open || rest <= 0) maskMore.removeAttribute("aria-label");
+  else maskMore.setAttribute("aria-label", t("mask.moreAria", { n: rest }));
+  $("span", maskChoose).textContent = t(n ? "mask.edit" : "mask.protect");
+  renderMaskHelp(n);
+}
+
+// renderMaskHelp: while nothing is protected the section is one line, an
+// invitation and the button; what the AI gets is said once there is a chip.
+function renderMaskHelp(n) {
+  const mode = maskMode($("#c-type").value);
+  const help = $("#mask-help");
+  // Markup from i18n.js only: the sentence shows what a code looks like.
+  help.innerHTML = mode && n ? t(mode === "strict" ? "mask.strict" : "mask.origin") : "";
+  help.hidden = !n;
+  $("#mask-none").hidden = n > 0;
+  maskField.setAttribute("aria-describedby", n ? "mask-help" : "mask-none");
 }
 
 function updateMaskUI() {
-  const mode = maskMode($("#c-type").value);
-  maskField.hidden = !mode;
-  // Markup from i18n.js only: the sentence shows what a code looks like.
-  $("#mask-help").innerHTML = mode ? t(mode === "strict" ? "mask.strict" : "mask.origin") : "";
+  maskField.hidden = !maskMode($("#c-type").value);
   renderMasks();
 }
 
@@ -1147,13 +1161,14 @@ const pickQ = $("#pick-q");
 const pickStatus = $("#pick-status");
 const pickResults = $("#pick-results");
 const pickManual = $("#pick-manual");
+const pickManualField = $("#pick-manual-field");
 const PICK_WAIT_MS = 250;
 const MASK_PART_MAX = 200; // the server's limit for object and field
 
 // pick is the picker's state while it is open: the chosen columns by key (in
 // the order chosen), the last answer, a problem to show instead, and the rows
 // drawn, which the checkboxes point at by index.
-const pick = { sel: new Map(), res: null, problem: "", note: false, rows: [], seq: 0, timer: 0 };
+const pick = { sel: new Map(), res: null, problem: null, rows: [], seq: 0, timer: 0, first: true };
 
 function openPicker() {
   resetPicker();
@@ -1169,36 +1184,68 @@ function openPicker() {
 function resetPicker() {
   clearTimeout(pick.timer);
   pick.seq++;
-  Object.assign(pick, { sel: new Map(), res: null, problem: "", note: false, rows: [] });
+  Object.assign(pick, { sel: new Map(), res: null, problem: null, rows: [], first: true });
   pickQ.value = "";
   pickManual.value = "";
   setManualError("");
   pickResults.replaceChildren();
+  pickResults.after(pickManualField);
   pickResults.removeAttribute("aria-busy");
   setPickStatus("");
+  setSearchShown(true);
+  pickDlg.classList.remove("has-list");
 }
 
-function setPickStatus(text, error = false) {
+// setPickStatus shows a count or a note, or an error: an alert, with the
+// database's own message on a second, smaller line.
+function setPickStatus(text, { error = false, detail = "" } = {}) {
   pickStatus.classList.toggle("is-error", error);
-  if (error) showMessage(pickStatus, "error", text);
-  else pickStatus.textContent = text;
+  if (error) pickStatus.setAttribute("role", "alert");
+  else pickStatus.removeAttribute("role");
+  if (!error) {
+    pickStatus.textContent = text;
+    return;
+  }
+  const line = document.createElement("span");
+  showMessage(line, "error", text);
+  pickStatus.replaceChildren(line);
+  if (!detail) return;
+  const small = document.createElement("small");
+  small.className = "pick-detail";
+  small.textContent = detail;
+  pickStatus.append(small);
 }
 
+// The primary button says what it does: apply the choice, or just close
+// when there is nothing to apply.
 function updatePickUse() {
-  $("#pick-use").textContent = t("pick.use", { n: pick.sel.size });
+  const n = pick.sel.size;
+  const same = n === state.masks.length && state.masks.every((m) => pick.sel.has(maskKey(m)));
+  $("#pick-use").textContent = n === 0 && same ? t("common.close") : t("pick.apply", { n });
 }
 
-// columnsProblem is what to say instead of the list, or "".
+// Without a connection string there is nothing to search: adding by name
+// is the way, so the search box steps aside.
+function setSearchShown(shown) {
+  pickQ.closest(".input-icon").hidden = !shown;
+  $('label[for="pick-q"]').hidden = !shown;
+}
+
+// columnsProblem is what to say instead of the list, or null.
 function columnsProblem(res) {
-  if (!res.ok) return t("pick.failed", { msg: testError(res).localized });
-  return res.supported === false ? t("pick.unsupported") : "";
+  if (!res.ok) return { text: t("pick.failed"), detail: testError(res).localized, error: true };
+  return res.supported === false ? { text: t("pick.unsupported") } : null;
 }
 
 async function searchColumns() {
   clearTimeout(pick.timer);
   const seq = ++pick.seq;
   // Nothing to connect to yet: a note, not an error.
-  if (!state.editing && !$("#c-dsn").value.trim()) return showColumns(null, t("pick.needDsn"), true);
+  if (!state.editing && !$("#c-dsn").value.trim()) {
+    setSearchShown(false);
+    showColumns(null, { text: t("pick.needDsn") });
+    return pickManual.focus();
+  }
   pickResults.setAttribute("aria-busy", "true");
   if (!pick.res && !pick.problem) pickStatus.innerHTML = `<span class="spinner" aria-hidden="true"></span>${esc(t("pick.searching"))}`;
   let res = null;
@@ -1207,18 +1254,20 @@ async function searchColumns() {
     res = await api("POST", "api/columns", { ...testBody(), q: pickQ.value.trim() });
     problem = columnsProblem(res);
   } catch (err) {
-    problem = t("pick.failed", { msg: err.localized });
+    problem = { text: t("pick.failed"), detail: err.localized, error: true };
   }
   // A newer search, or closing the picker, makes this answer stale.
   if (seq !== pick.seq) return;
   pickResults.removeAttribute("aria-busy");
   showColumns(problem ? null : res, problem);
+  // The database did not answer the first search: adding by name is next.
+  if (problem?.error && pick.first) pickManual.focus();
+  pick.first = false;
 }
 
-function showColumns(res, problem, note = false) {
+function showColumns(res, problem) {
   pick.res = res;
   pick.problem = problem;
-  pick.note = note;
   renderPick();
 }
 
@@ -1232,7 +1281,7 @@ function pickStatusText() {
 function pickRow(c) {
   const i = pick.rows.push(c) - 1;
   const type = c.type ? `<small class="pick-type">${esc(c.type)}</small>` : "";
-  return `<li><label class="pick-row"><input type="checkbox" data-i="${i}"${pick.sel.has(maskKey(c)) ? " checked" : ""}>
+  return `<li><label class="pick-row" title="${esc(maskLabel(c))}"><input type="checkbox" data-i="${i}"${pick.sel.has(maskKey(c)) ? " checked" : ""}>
     <span class="pick-name"><b>${esc(c.field)}</b> <span class="muted">${esc(c.object)}</span></span>${type}</label></li>`;
 }
 
@@ -1251,12 +1300,19 @@ function renderPick() {
   const chosen = [...pick.sel.values()].filter((m) => !listed.has(maskKey(m)) && fold(maskLabel(m)).includes(q)).sort(byMaskLabel);
   const suggested = cols.filter((c) => c.suggested);
   const others = cols.filter((c) => !c.suggested);
-  const all = `<button type="button" class="btn btn-ghost btn-sm pick-all" data-pick-all>${esc(t("pick.selectSuggested"))}</button>`;
+  const all = `<button type="button" class="btn btn-ghost btn-sm pick-all" data-pick-all aria-label="${esc(t("pick.selectSuggestedAria", { n: suggested.length }))}">${esc(t("pick.selectSuggested"))}</button>`;
   pick.rows = [];
   pickResults.innerHTML = pickGroup(t("pick.chosen"), chosen)
     + pickGroup(t("pick.suggested"), suggested, all)
     + pickGroup(suggested.length ? t("pick.other") : t("pick.columns"), others);
-  if (pick.problem) setPickStatus(pick.problem, !pick.note);
+  // A full height only once there is a list, so it does not jump while
+  // searching; a note or an error alone keeps the picker short.
+  pickDlg.classList.toggle("has-list", !!pick.res || pick.rows.length > 0);
+  // With no list from the database, adding by name comes first, right under
+  // the message, in the reading and tab order too.
+  if (pick.problem) pickResults.before(pickManualField);
+  else pickResults.after(pickManualField);
+  if (pick.problem) setPickStatus(pick.problem.text, pick.problem);
   else setPickStatus(pickStatusText());
 }
 

@@ -446,22 +446,6 @@
         </ul>
       </fieldset>
 
-      <!-- Shown only for the types the server says can mask columns
-           (meta.db_types[type].mask). -->
-      <fieldset id="mask-field" aria-describedby="mask-help" hidden>
-        <legend data-i18n="mask.legend">Protected data</legend>
-        <p class="hint" id="mask-help"></p>
-        <div class="mask-row">
-          <ul class="mask-chips" id="mask-chips" data-i18n-attr="aria-label:mask.chipsLabel" aria-label="Protected columns"></ul>
-          <p class="hint" id="mask-none" data-i18n="mask.none">No protected columns</p>
-          <button type="button" class="btn btn-ghost btn-sm" id="mask-more" aria-expanded="false" aria-controls="mask-chips" hidden></button>
-          <button type="button" class="btn btn-sm" id="mask-choose" aria-haspopup="dialog" aria-describedby="c-masks-err">
-            <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span data-i18n="mask.choose">Choose columns…</span>
-          </button>
-        </div>
-        <p class="field-error" id="c-masks-err" hidden></p>
-      </fieldset>
-
       <fieldset>
         <legend data-i18n="form.limits">Limits</legend>
         <div class="field-row">
@@ -482,6 +466,22 @@
           <input type="checkbox" class="switch" id="c-enabled" name="enabled" checked>
           <span><b data-i18n="form.enabled">Active connection</b><small data-i18n="form.enabledHint"></small></span>
         </label>
+      </fieldset>
+
+      <!-- Shown only for the types the server says can mask columns
+           (meta.db_types[type].mask). -->
+      <fieldset id="mask-field" aria-describedby="mask-none" hidden>
+        <legend data-i18n="mask.legend">Protected data</legend>
+        <p class="hint" id="mask-help" hidden></p>
+        <div class="mask-row">
+          <ul class="mask-chips" id="mask-chips" data-i18n-attr="aria-label:mask.chipsLabel" aria-label="Protected columns"></ul>
+          <p class="hint" id="mask-none" data-i18n="mask.empty"></p>
+          <button type="button" class="btn btn-ghost btn-sm" id="mask-more" aria-expanded="false" aria-controls="mask-chips" hidden></button>
+          <button type="button" class="btn btn-sm" id="mask-choose" aria-haspopup="dialog" aria-describedby="c-masks-err">
+            <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span>Protect columns…</span>
+          </button>
+        </div>
+        <p class="field-error" id="c-masks-err" hidden></p>
       </fieldset>
     </div>
 
@@ -516,7 +516,7 @@
 
       <div id="pick-results" class="pick-results"></div>
 
-      <div class="field">
+      <div class="field" id="pick-manual-field">
         <label for="pick-manual" data-i18n="pick.manual">Add by name</label>
         <p class="hint" id="pick-manual-hint" data-i18n="pick.manualHint"></p>
         <div class="input-group">
