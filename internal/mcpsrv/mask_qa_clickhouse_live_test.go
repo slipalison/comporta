@@ -2,7 +2,6 @@ package mcpsrv
 
 import (
 	"context"
-	"os"
 	"testing"
 
 	"github.com/slipalison/comporta/internal/model"
@@ -45,27 +44,28 @@ func TestLiveMaskQAClickHouse(t *testing.T) {
 		l.checkPseudonyms(t, "SELECT * FROM users ORDER BY id", "SELECT * FROM m_users ORDER BY id", 2)
 	})
 	t.Run("materialized view inner table", func(t *testing.T) {
-		if os.Getenv("COMPORTA_QA_RUN_GAPS") == "" {
-			t.Skip("known gap: the inner table of a materialized view without TO (.inner_id.<uuid>) is not in the catalog: its rows come back in clear")
-		}
 		var inner string
 		err := l.pool.QueryRowContext(context.Background(),
 			"SELECT name FROM system.tables WHERE database = currentDatabase() AND name LIKE '.inner%' LIMIT 1").Scan(&inner)
 		failIf(t, err != nil, "inner table: %v", err)
-		l.tool(t, "sql_query", "SELECT * FROM `"+inner+"`", nil)
+		if out, isErr := l.tool(t, "sql_query", "SELECT * FROM `"+inner+"`", nil); !isErr {
+			t.Errorf("the storage table of a materialized view must be refused: %s", qaShort(out))
+		}
 	})
 	t.Run("error messages kept in system tables", func(t *testing.T) {
-		if os.Getenv("COMPORTA_QA_RUN_GAPS") == "" {
-			t.Skip("known gap: system.errors and system.text_log keep the full message of errors the gateway hides " +
-				"(Cannot parse string '…' as Int64), from any client, the gateway included")
-		}
 		// Another client (or a hidden error of the gateway) fails a cast of cpf.
 		var n int64
 		err := l.pool.QueryRowContext(context.Background(), "SELECT toInt64(assumeNotNull(cpf)) FROM users WHERE id = 1").Scan(&n)
 		failIf(t, err == nil, "the cast should fail")
 		l.setup("SYSTEM FLUSH LOGS")
-		l.tool(t, "sql_query", "SELECT last_error_message FROM system.errors WHERE name = 'CANNOT_PARSE_TEXT'", nil)
-		l.tool(t, "sql_query", "SELECT message FROM system.text_log WHERE message ILIKE '%Cannot parse string%' ORDER BY event_time_microseconds DESC LIMIT 3", nil)
+		for _, q := range []string{
+			"SELECT last_error_message FROM system.errors WHERE name = 'CANNOT_PARSE_TEXT'",
+			"SELECT message FROM system.text_log WHERE message ILIKE '%Cannot parse string%' ORDER BY event_time_microseconds DESC LIMIT 3",
+		} {
+			if out, isErr := l.tool(t, "sql_query", q, nil); !isErr {
+				t.Errorf("%s must be refused: %s", q, qaShort(out))
+			}
+		}
 	})
 	l.run(clickhouseQACases)
 }
