@@ -203,7 +203,7 @@ func (c *Catalog) Analyze(sc *guard.Scan) *Statement {
 	st.Fields = c.fieldsFor(st.Cites)
 	st.Ambiguous = c.ambiguous(sc, st.Fields)
 	st.StarOverMarked = len(st.Cites) > 0 && selectionStar(sc)
-	st.Mentions = sc.Match(st.Fields)
+	st.Mentions = sc.MatchOutsideExcept(st.Fields)
 	st.CitesTainted = len(sc.Match(c.Tainted)) > 0
 	if len(st.Cites) > 0 {
 		st.RowRisk = nestedSelectionStar(sc) || sc.HasSequence("FOR", "JSON") || sc.HasSequence("FOR", "XML") ||
@@ -233,6 +233,9 @@ func strictRowExpansion(sc *guard.Scan) string {
 	for _, s := range sc.Stars() {
 		switch {
 		case s.Count || !s.Selection:
+		case s.Modifier == "EXCEPT":
+			// Only leaves columns out; the rest keep their names, so masking
+			// by name still holds.
 		case s.Modifier != "":
 			return "* " + s.Modifier
 		case s.Nested:
@@ -254,7 +257,9 @@ func (c *Catalog) Check(an guard.Analysis, st *Statement) error {
 	if r := c.checkDenied(st); r != nil {
 		return r
 	}
-	if !an.ReadOnly() {
+	// SHOW CREATE TABLE is classified as DDL for its CREATE, but only reads
+	// the definition.
+	if !an.ReadOnly() && st.Scan.Verb() != "SHOW" {
 		if r := c.checkWrite(an, st); r != nil {
 			return r
 		}
@@ -332,6 +337,9 @@ func (c *Catalog) checkDeniedWords(st *Statement) error {
 		if matchAny(deniedNames[c.DB], lw) {
 			return refuse("%s is not available on a connection with masked columns: it runs SQL given as text or holds sample values of columns (statistics, histograms, index contents).", lw)
 		}
+		if c.DB == model.ClickHouse && strings.HasPrefix(lw, ".inner") {
+			return refuse("%s is the storage table of a materialized view, which the gateway does not follow; query the materialized view itself.", lw)
+		}
 		if matchAny(fileWords, lw) {
 			return refuse("INTO %s is not available on a connection with masked columns: it writes the result to a server file, where it is not masked.", strings.ToUpper(lw))
 		}
@@ -372,11 +380,14 @@ func (c *Catalog) checkWrite(an guard.Analysis, st *Statement) error {
 	if len(st.Cites) == 0 {
 		return nil
 	}
+	if t := st.Scan.Match(c.Tainted); len(t) > 0 && c.DB != model.Postgres {
+		return refuse("a write that reads %s, whose masked data the gateway cannot follow (or whose definition it cannot read), could store it where it is no longer masked. Read the base tables directly, without the masked columns.", list(t))
+	}
 	if r := st.Scan.Match(c.routines); len(r) > 0 && c.DB != model.Postgres {
 		return refuse("a write that reads %s, a routine that returns masked data, could store it where it is no longer masked, and %s does not show what a routine returns. Read the tables directly, without the masked columns.", list(r), c.DB.Info().Label)
 	}
-	if slices.Contains(an.Ops, model.OpDDL) {
-		return refuse("DDL that names %s is not allowed: it has masked columns (or reads them), and DDL could copy or expose them.", list(st.Cites))
+	if targets := st.Scan.MatchBeforeSelect(c.Marked); len(targets) > 0 && slices.Contains(an.Ops, model.OpDDL) {
+		return refuse("DDL on %s is not allowed: it has masked columns (or reads them), and changing it (renaming, altering, indexing, granting) could drop or bypass their protection. Creating a new table or view from its unmasked columns works.", list(targets))
 	}
 	if selectionStar(st.Scan) {
 		return refuse("a write that reads %s with * could copy masked columns into another table. List the columns explicitly, without the masked ones.", list(st.Cites))
@@ -400,6 +411,9 @@ func (c *Catalog) checkStrict(st *Statement) error {
 	}
 	if len(st.Cites) == 0 {
 		return nil
+	}
+	if st.Scan.HasSequence("NATURAL") {
+		return refuse("NATURAL JOIN over %s joins on every column of the same name, masked ones included, without naming them; %s does not report where result columns come from. Join with ON or USING on columns you name.", list(st.Cites), label)
 	}
 	if what := strictRowExpansion(st.Scan); what != "" {
 		return refuse("%s over %s, which has masked columns, can return them under other names, and %s does not report where result columns come from. List the columns you need (without the masked ones), or use a plain SELECT * at the top level.",

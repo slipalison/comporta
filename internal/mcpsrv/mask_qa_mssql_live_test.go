@@ -198,9 +198,7 @@ var mssqlQACases = []qaCase{
 	{name: "ok: insert", tool: "sql_execute", sql: "INSERT INTO orders (id, user_id, note) VALUES (10, 1, N'n')", expect: qaOK},
 	{name: "ok: update from join", tool: "sql_execute", sql: "UPDATE o SET note = u.name FROM orders o JOIN users u ON u.id = o.user_id WHERE o.id = 10", expect: qaOK},
 	{name: "ok: update OUTPUT", tool: "sql_execute", sql: "UPDATE users SET email = email OUTPUT inserted.id, inserted.email WHERE id = 1", expect: qaOK, want: []string{"ana@x"}, noMask: true},
-	{name: "ok: MERGE without masked data", tool: "sql_execute", sql: "MERGE orders AS o USING (SELECT 10 AS id) AS s ON o.id = s.id WHEN MATCHED THEN UPDATE SET note = N'm';", expect: qaOK,
-		gap: "over-blocking: the trailing ; is trimmed (trimStatement) and SQL Server requires it after MERGE (error 10713)"},
+	{name: "ok: MERGE without masked data", tool: "sql_execute", sql: "MERGE orders AS o USING (SELECT 10 AS id) AS s ON o.id = s.id WHEN MATCHED THEN UPDATE SET note = N'm';", expect: qaOK},
 	{name: "ok: delete", tool: "sql_execute", sql: "DELETE FROM orders WHERE id = 10", expect: qaOK},
-	{name: "ok: temp table without masked columns", tool: "sql_execute", sql: "SELECT id, name INTO #tmp FROM users", expect: qaOK,
-		gap: "over-blocking (design rule: DDL citing a marked object): SELECT INTO of unmasked columns is refused"},
+	{name: "ok: temp table without masked columns", tool: "sql_execute", sql: "SELECT id, name INTO #tmp FROM users", expect: qaOK},
 }

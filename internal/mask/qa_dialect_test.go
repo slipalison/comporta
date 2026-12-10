@@ -99,8 +99,7 @@ func TestQAStrictDialects(t *testing.T) {
 		// (see db.checkLexerSettings).
 		{model.MySQL, "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'", "SET is not available", ""},
 		{model.MySQL, "SELECT * FROM performance_schema.threads", "is not available", ""},
-		{model.MySQL, "SELECT lead_id FROM users NATURAL JOIN leads", "NATURAL JOIN",
-			"NATURAL JOIN filters by every column of the same name (cpf) without naming it: the level-2 refusal of filters is bypassed"},
+		{model.MySQL, "SELECT lead_id FROM users NATURAL JOIN leads", "NATURAL JOIN", ""},
 		{model.MySQL, "SELECT QUERY_SAMPLE_TEXT FROM performance_schema.events_statements_summary_by_digest", "is not available", ""},
 		// MySQL statements that must keep working.
 		{model.MySQL, "SELECT * FROM users", "", ""},
@@ -109,8 +108,7 @@ func TestQAStrictDialects(t *testing.T) {
 		{model.MySQL, "VALUES ROW(1, 'x'), ROW(2, 'y')", "", ""},
 		{model.MySQL, "SELECT * FROM (SELECT id, name FROM users) t", "", ""},
 		{model.MySQL, "SELECT @v := name AS n FROM users", "", ""},
-		{model.MySQL, "SHOW CREATE TABLE users", "",
-			"over-blocking: SHOW CREATE TABLE is classified as DDL (the CREATE keyword) and DDL citing users is refused"},
+		{model.MySQL, "SHOW CREATE TABLE users", "", ""},
 
 		// ClickHouse lexical forms.
 		{model.ClickHouse, "SELECT name FROM users # cpf", "cpf is masked", ""},
@@ -145,8 +143,7 @@ func TestQAStrictDialects(t *testing.T) {
 		{model.ClickHouse, "SELECT * FROM view(SELECT id, name FROM users)", "", ""},
 		{model.ClickHouse, "SELECT t.2 FROM (SELECT (id, name) AS t FROM users)", "", ""},
 		{model.ClickHouse, "SELECT formatRow('CSV', id, name) FROM users", "", ""},
-		{model.ClickHouse, "SELECT * EXCEPT (email) FROM users", "",
-			"over-blocking: * EXCEPT keeps the remaining columns' names, so masking by name still holds"},
+		{model.ClickHouse, "SELECT * EXCEPT (email) FROM users", "", ""},
 	}, strictCatalog)
 }
 
@@ -184,8 +181,7 @@ func TestQAOriginDialect(t *testing.T) {
 		{model.SQLServer, "UPDATE orders SET note = (SELECT TOP 1 [çp​f] FROM users)", "cannot name masked columns", ""},
 		// What must keep working.
 		{model.SQLServer, "UPDATE orders SET note = (SELECT TOP 1 name FROM users)", "", ""},
-		{model.SQLServer, "SELECT id, name INTO #tmp FROM users", "",
-			"over-blocking (design rule: DDL citing a marked object): SELECT INTO of unmasked columns"},
+		{model.SQLServer, "SELECT id, name INTO #tmp FROM users", "", ""},
 	}, origin)
 }
 
@@ -195,7 +191,7 @@ func TestQAOriginFilterOnlyMention(t *testing.T) {
 	c := qaOriginCatalog()
 	_, sc := scanOf(t, model.SQLServer, "SELECT COUNT(*) AS n FROM users WHERE cpf IS NOT NULL")
 	d := c.Decide(c.Analyze(sc), origins("n"))
-	skipGap(t, "over-masking: a mention only in WHERE masks COUNT(*), although filtering by cpf is allowed on origin engines")
+	skipGap(t, "over-masking (documented limit): SQL Server and SQLite show no plan, so a mention only in WHERE masks COUNT(*); PostgreSQL decides from the plan")
 	if d.Masked[0] {
 		t.Errorf("COUNT(*) filtered by cpf is masked")
 	}

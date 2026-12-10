@@ -260,7 +260,8 @@ func TestLiveMaskPostgres(t *testing.T) {
 		"DO $$ BEGIN EXECUTE 'SELECT 1'; END $$":                                                                 "DO is not available",
 		"CREATE FUNCTION f_x() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 'x'; END $$":                     "CREATE/ALTER FUNCTION",
 		"INSERT INTO orders SELECT * FROM users":                                                                 "with *",
-		"CREATE TABLE copy AS SELECT name FROM users":                                                            "DDL that names users",
+		"CREATE TABLE copy AS SELECT * FROM users":                                                               "with *",
+		"ALTER TABLE users RENAME TO people":                                                                     "DDL on users",
 		"INSERT INTO users (id, name) VALUES (1, 'dup')":                                                         "!SQLSTATE 23505",
 		"UPDATE orders SET note = (SELECT format('%s', u) FROM users u LIMIT 1)":                                 "computes values from masked data",
 	})

@@ -1,6 +1,7 @@
 package guard
 
 import (
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +25,10 @@ type Scan struct {
 	db    model.DBType
 	toks  []token // code tokens: comments dropped, unicode escapes decoded
 	names map[string]bool
+	// counts: how many times each name was added; excepted: how many of
+	// those come from a ClickHouse * EXCEPT (...) list, which only leaves
+	// columns out.
+	counts, excepted map[string]int
 }
 
 // Star is one * in the statement.
@@ -53,18 +58,86 @@ func ScanSQL(dbType model.DBType, query string) (*Scan, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Scan{db: dbType, names: map[string]bool{}}
+	s := &Scan{db: dbType, names: map[string]bool{}, counts: map[string]int{}, excepted: map[string]int{}}
 	for i := 0; i < len(all); i++ {
 		t := all[i]
 		if t.unicode {
 			t.text, i = decodeUnicode(all, i)
 		}
-		s.addNames(t)
+		addNames(t, func(n string) { s.names[n] = true; s.counts[n]++ })
 		if t.kind != tkComment {
 			s.toks = append(s.toks, t)
 		}
 	}
+	if dbType == model.ClickHouse {
+		for _, i := range s.exceptLists() {
+			addNames(s.toks[i], func(n string) { s.excepted[n]++ })
+		}
+	}
 	return s, nil
+}
+
+// exceptLists returns the names of the ClickHouse * EXCEPT lists made only
+// of plain column names: * EXCEPT cpf, * EXCEPT [STRICT] (cpf, email).
+func (s *Scan) exceptLists() []int {
+	var out []int
+	for i, t := range s.toks {
+		if t.kind != tkStar || s.word(i+1) != "EXCEPT" {
+			continue
+		}
+		j := i + 2
+		if s.word(j) == "STRICT" {
+			j++
+		}
+		if s.isName(j) {
+			out = append(out, j)
+			continue
+		}
+		var names []int
+		for k := j + 1; s.kind(j) == tkLParen && k < len(s.toks); k += 2 {
+			if !s.isName(k) {
+				break
+			}
+			names = append(names, k)
+			if s.kind(k+1) == tkRParen {
+				out = append(out, names...)
+				break
+			}
+			if s.kind(k+1) != tkComma {
+				break
+			}
+		}
+	}
+	return out
+}
+
+// MatchOutsideExcept is Match without the names that appear only in
+// ClickHouse * EXCEPT lists.
+func (s *Scan) MatchOutsideExcept(set map[string]bool) []string {
+	var out []string
+	for _, n := range s.Match(set) {
+		if s.counts[n] > s.excepted[n] {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// MatchBeforeSelect returns, sorted, the names of set (folded) written as
+// names before the statement's first SELECT: the objects a DDL statement
+// acts on (ALTER TABLE users, CREATE INDEX ON users), as opposed to those
+// its query reads (CREATE TABLE t AS SELECT ... FROM users).
+func (s *Scan) MatchBeforeSelect(set map[string]bool) []string {
+	found := map[string]bool{}
+	for i, t := range s.toks {
+		if t.kind == tkWord && t.text == "SELECT" {
+			break
+		}
+		if n := Fold(t.text); s.isName(i) && set[n] {
+			found[n] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(found))
 }
 
 // decodeUnicode decodes a PostgreSQL U&'...' token, honouring a UESCAPE 'c'
@@ -123,26 +196,26 @@ func unescapeUnicode(s string, esc byte) string {
 	return b.String()
 }
 
-func (s *Scan) addNames(t token) {
+func addNames(t token, add func(string)) {
 	switch t.kind {
 	case tkWord:
-		s.names[Fold(t.text)] = true
+		add(Fold(t.text))
 	case tkString, tkIdent, tkComment:
-		s.addText(t.text)
+		addText(t.text, add)
 		if t.raw != "" {
-			s.addText(t.raw)
+			addText(t.raw, add)
 		}
 	}
 }
 
 // addText adds the names in a literal, quoted name or comment: the whole
 // text and every word in it.
-func (s *Scan) addText(text string) {
+func addText(text string, add func(string)) {
 	if whole := Fold(strings.TrimSpace(text)); whole != "" && utf8.RuneCountInString(whole) <= 256 {
-		s.names[whole] = true
+		add(whole)
 	}
 	for _, w := range literalWords(text) {
-		s.names[w] = true
+		add(w)
 	}
 }
 

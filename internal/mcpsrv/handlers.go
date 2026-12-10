@@ -182,7 +182,7 @@ func (s *Server) runSQL(ctx context.Context, c *call, conn model.Connection, a s
 		c.entry.Operation += " (dry-run)"
 	}
 	req := db.SQLRequest{
-		Query:       trimStatement(a.SQL),
+		Query:       trimStatement(conn.Type, a.SQL),
 		Args:        sqlParams(a.Params),
 		Write:       write,
 		ReturnsRows: an.ReturnsRows,
@@ -304,9 +304,14 @@ func addMaskedColumn(ctx context.Context, pool *sql.DB, conn model.Connection, o
 }
 
 // trimStatement drops the trailing semicolons the classifier already accepted
-// as the end of the one statement: Oracle refuses them (ORA-00933).
-func trimStatement(q string) string {
-	return strings.TrimRight(strings.TrimSpace(q), "; \t\r\n")
+// as the end of the one statement: Oracle refuses them (ORA-00933). SQL
+// Server keeps one, which MERGE requires (error 10713).
+func trimStatement(dbType model.DBType, q string) string {
+	out := strings.TrimRight(strings.TrimSpace(q), "; \t\r\n")
+	if dbType == model.SQLServer && len(out) < len(strings.TrimRight(q, " \t\r\n")) {
+		out += ";"
+	}
+	return out
 }
 
 // sqlParams turns JSON values into driver arguments: integers stay integers,

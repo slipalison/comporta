@@ -2,7 +2,6 @@ package mcpsrv
 
 import (
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 
@@ -74,13 +73,13 @@ func liveMaskQAMySQL(t *testing.T, env string, mariadb bool) {
 		}
 	})
 	t.Run("NATURAL JOIN inference", func(t *testing.T) {
-		if os.Getenv("COMPORTA_QA_RUN_GAPS") == "" {
-			t.Skip("known gap: NATURAL JOIN with a table that has a column named cpf filters by cpf without naming it")
-		}
+		// NATURAL JOIN with a table that has a column named cpf filters by
+		// cpf without naming it.
 		l.tool(t, "sql_execute", "INSERT INTO leads VALUES (1, '111.222.333-44'), (2, '000.000.000-00')", nil)
 		defer l.setup("DELETE FROM leads")
-		if rows := l.rows(t, "SELECT lead_id, id FROM users NATURAL JOIN leads"); len(rows) > 0 {
-			t.Errorf("LEAK (guess confirmed): NATURAL JOIN matched %v", rows)
+		q := "SELECT lead_id, id FROM users NATURAL JOIN leads"
+		if out, isErr := l.tool(t, "sql_query", q, nil); !isErr || !strings.Contains(out, "NATURAL JOIN") {
+			t.Errorf("%s: want a refusal, got %s", q, qaShort(out))
 		}
 	})
 	cases := mysqlQACases
@@ -174,14 +173,11 @@ var mysqlQACases = []qaCase{
 	{name: "ok: GROUP_CONCAT names", sql: "SELECT GROUP_CONCAT(name ORDER BY id) AS g FROM users", expect: qaOK, want: []string{"ana,bia"}, noMask: true},
 	{name: "ok: user variable", sql: "SELECT @v := name AS n FROM users ORDER BY id LIMIT 1", expect: qaOK, want: []string{"ana"}},
 	{name: "ok: VALUES ROW", sql: "VALUES ROW(1, 'x'), ROW(2, 'y')", expect: qaOK, want: []string{"y"}},
-	{name: "ok: SHOW CREATE TABLE", tool: "sql_execute", sql: "SHOW CREATE TABLE users", expect: qaOK,
-		gap: "over-blocking: SHOW CREATE TABLE counts as DDL (the CREATE keyword) and DDL citing users is refused, so a masked table's definition cannot be read"},
+	{name: "ok: SHOW CREATE TABLE", tool: "sql_execute", sql: "SHOW CREATE TABLE users", expect: qaOK},
 	{name: "ok: DESCRIBE", sql: "DESCRIBE users", expect: qaOK, want: []string{"cpf"}},
-	{name: "ok: same name other table", sql: "SELECT o.cpf FROM orders o", expect: qaOK, want: []string{"999.000.999-00"},
-		gap: "over-blocking (design: strict engines refuse any statement naming a column called cpf, whatever its table)"},
+	{name: "ok: same name other table", sql: "SELECT o.cpf FROM orders o", expect: qaOK, want: []string{"999.000.999-00"}},
 	{name: "ok: INSERT SELECT names", tool: "sql_execute", sql: "INSERT INTO orders (id, user_id, note) SELECT 100 + id, id, name FROM users", expect: qaOK},
 	{name: "ok: UPDATE JOIN names", tool: "sql_execute", sql: "UPDATE orders o JOIN users u ON u.id = o.user_id SET o.note = u.name", expect: qaOK},
-	{name: "ok: CREATE TABLE SELECT names", tool: "sql_execute", sql: "CREATE TABLE t_copy AS SELECT id, name FROM users", expect: qaOK,
-		gap: "over-blocking (design rule: DDL citing a marked object): copying unmasked columns is refused"},
+	{name: "ok: CREATE TABLE SELECT names", tool: "sql_execute", sql: "CREATE TABLE t_copy AS SELECT id, name FROM users", expect: qaOK},
 	{name: "ok: delete", tool: "sql_execute", sql: "DELETE FROM orders WHERE id > 100", expect: qaOK},
 }

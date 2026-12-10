@@ -165,14 +165,16 @@ func TestMaskedSQLiteWrites(t *testing.T) {
 	e.refused("INSERT INTO orders (user_id, total) SELECT id, length(doc) FROM v_users", true, "cannot name masked columns (doc")
 	e.refused("DELETE FROM users WHERE id = 99 RETURNING *", true, "with *")
 	e.refused("INSERT INTO orders SELECT * FROM users", true, "with *")
-	e.refused("CREATE TABLE x AS SELECT name FROM users", true, "DDL that names users")
-	e.refused("CREATE VIEW x AS SELECT name FROM v_users", true, "DDL that names v_users")
-	e.refused("DROP VIEW v_safe", true, "DDL that names v_safe")
+	e.refused("CREATE TABLE x AS SELECT * FROM users", true, "with *")
+	e.refused("DROP VIEW v_safe", true, "DDL on v_safe")
+	e.refused("ALTER TABLE users RENAME TO people", true, "DDL on users")
 
 	res, m, err := e.run("UPDATE users SET name = 'x' WHERE id = 2 RETURNING id, name", true)
 	failIf(t, err != nil || res.RowCount != 1 || slices.ContainsFunc(m, func(f mask.Family) bool { return f != mask.Clear }), "allowed write: %+v %v %v", res, m, err)
 	res, _, err = e.run("INSERT INTO orders (user_id, total) VALUES (1, 5)", true)
 	failIf(t, err != nil || *res.RowsAffected != 1, "plain insert: %+v %v", res, err)
+	_, _, err = e.run("CREATE TABLE x AS SELECT id, name FROM users", true)
+	failIf(t, err != nil, "a new table from unmasked columns: %v", err)
 }
 
 func TestMaskedSQLiteDenied(t *testing.T) {
