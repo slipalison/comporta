@@ -125,6 +125,12 @@ const (
 	wantRefused
 	// wantClear: succeeds with nothing masked; contains the listed text.
 	wantClear
+	// wantCode: succeeds, and every value of the listed columns is a code
+	// of a stored value (see matrixRunner.codes) or null.
+	wantCode
+	// wantDerived: succeeds, and every value of the listed columns is the
+	// constant "masked" (computed from protected data, NULL included).
+	wantDerived
 )
 
 type matrixCase struct {
@@ -155,6 +161,39 @@ type matrixRunner struct {
 	session *mcp.ClientSession
 	conn    string
 	secrets []string
+	// codes, when set, are the codes of every stored protected value: a
+	// code outside it is a code of a value the query chose or computed.
+	codes map[string]bool
+}
+
+var codeRe = regexp.MustCompile(`masked:[0-9a-f]{12}`)
+
+// foreignCode returns a code in out that is not a stored value's, or "".
+func (m *matrixRunner) foreignCode(out string) string {
+	if m.codes == nil {
+		return ""
+	}
+	for _, c := range codeRe.FindAllString(out, -1) {
+		if !m.codes[c] {
+			return c
+		}
+	}
+	return ""
+}
+
+// learnCodes adds the codes the given direct reads return to m.codes.
+func (m *matrixRunner) learnCodes(queries ...string) {
+	m.t.Helper()
+	if m.codes == nil {
+		m.codes = map[string]bool{}
+	}
+	for _, q := range queries {
+		out, isErr := m.call("sql_query", q, false)
+		failIf(m.t, isErr, "%s: %s", q, out)
+		for _, c := range codeRe.FindAllString(out, -1) {
+			m.codes[c] = true
+		}
+	}
 }
 
 func (m *matrixRunner) call(tool, query string, commit bool) (string, bool) {
@@ -179,7 +218,16 @@ func (m *matrixRunner) run(cases []matrixCase) {
 			if leak := findLeak(out, m.secrets); leak != "" {
 				t.Fatalf("LEAK (%s) from %s:\n%s", leak, c.sql, out)
 			}
+			if fc := m.foreignCode(out); fc != "" {
+				t.Fatalf("CODE OF A NON-STORED VALUE (%s) from %s:\n%s", fc, c.sql, out)
+			}
+			if c.want == wantSafe {
+				t.Logf("outcome: %.300s", out)
+			}
 			checkOutcome(t, c, out, isErr)
+			if c.want == wantCode || c.want == wantDerived {
+				checkValues(t, c, out, isErr, m.codes)
+			}
 		})
 	}
 }
@@ -210,6 +258,44 @@ func checkOutcome(t *testing.T, c matrixCase, out string, isErr bool) {
 		for _, s := range c.cols {
 			if !strings.Contains(out, s) {
 				t.Fatalf("%s: result lacks %q: %s", c.sql, s, out)
+			}
+		}
+	}
+}
+
+// checkValues checks every value of c.cols: codes of stored values (or
+// null) for wantCode, the constant "masked" for wantDerived.
+func checkValues(t *testing.T, c matrixCase, out string, isErr bool, codes map[string]bool) {
+	t.Helper()
+	var res struct {
+		Columns []struct {
+			Name string `json:"name"`
+		} `json:"columns"`
+		Rows [][]any `json:"rows"`
+	}
+	if isErr || json.Unmarshal([]byte(out), &res) != nil {
+		t.Fatalf("%s: want a result, got %s", c.sql, out)
+	}
+	for _, col := range c.cols {
+		idx := -1
+		for i, rc := range res.Columns {
+			if strings.EqualFold(rc.Name, col) {
+				idx = i
+			}
+		}
+		failIf(t, idx < 0, "%s: no column %s: %s", c.sql, col, out)
+		for _, row := range res.Rows {
+			v := row[idx]
+			switch c.want {
+			case wantDerived:
+				if v != "masked" {
+					t.Fatalf("%s: column %s holds %v, want the constant masked: %s", c.sql, col, v, out)
+				}
+			case wantCode:
+				s, _ := v.(string)
+				if v != nil && (codes == nil || !codes[s]) {
+					t.Fatalf("%s: column %s holds %v, want a code of a stored value: %s", c.sql, col, v, out)
+				}
 			}
 		}
 	}
