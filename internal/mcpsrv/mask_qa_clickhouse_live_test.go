@@ -60,13 +60,8 @@ func TestLiveMaskQAClickHouse(t *testing.T) {
 				"(Cannot parse string '…' as Int64), from any client, the gateway included")
 		}
 		// Another client (or a hidden error of the gateway) fails a cast of cpf.
-		rows, err := l.pool.QueryContext(context.Background(), "SELECT toInt64(assumeNotNull(cpf)) FROM users WHERE id = 1")
-		if err == nil {
-			for rows.Next() {
-			}
-			err = rows.Err()
-			_ = rows.Close()
-		}
+		var n int64
+		err := l.pool.QueryRowContext(context.Background(), "SELECT toInt64(assumeNotNull(cpf)) FROM users WHERE id = 1").Scan(&n)
 		failIf(t, err == nil, "the cast should fail")
 		l.setup("SYSTEM FLUSH LOGS")
 		l.tool(t, "sql_query", "SELECT last_error_message FROM system.errors WHERE name = 'CANNOT_PARSE_TEXT'", nil)
