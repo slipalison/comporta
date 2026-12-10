@@ -552,6 +552,9 @@ fieldset.pick-group { position: relative; gap: 0; border-top: 0; padding-top: 0;
 /* The object gives way first: one line per row, full name in the title. */
 .pick-name .muted { flex: 1 1 0; min-width: 6ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pick-type { color: var(--muted); font-family: var(--mono); white-space: nowrap; }
+/* A chosen column the database does not have: said quietly, in warn. */
+.pick-missing { display: inline-flex; align-items: center; gap: var(--s1); color: var(--warn); font-weight: 600; white-space: nowrap; }
+.mask-missing { display: inline-flex; color: var(--warn); margin-left: var(--s1); }
 
 .dialog-confirm { width: min(460px, calc(100vw - 32px)); }
 .dialog-confirm .dialog-body { gap: var(--s3); }

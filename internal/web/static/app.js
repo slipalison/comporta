@@ -39,6 +39,7 @@ const state = {
   formDirty: false,
   editing: null,
   masks: [], // the form's protected columns, sorted
+  maskMissing: new Set(), // keys the picker found in no column, until the form closes
 };
 
 const OPS = [
@@ -796,9 +797,15 @@ function setMasks(list) {
   state.masks = [...seen.values()].sort(byMaskLabel);
 }
 
+// missingNote marks a column the database does not have: an icon, and the
+// words for screen readers (the title carries them for the mouse).
+const missingNote = () => `<span class="mask-missing">${icon("alert")}<span class="sr-only">${esc(t("mask.missing"))}</span></span>`;
+
 function maskChip(m, i) {
   const name = maskLabel(m);
-  return `<li class="chip mask-chip" title="${esc(name)}"><span class="mask-name"><span class="mask-obj">${esc(m.object)}.</span><span>${esc(m.field)}</span></span><button type="button" class="mask-x" data-i="${i}" aria-label="${esc(t("mask.remove", { col: name }))}" title="${esc(t("mask.remove", { col: name }))}">${icon("close")}</button></li>`;
+  const missing = state.maskMissing.has(maskKey(m));
+  const title = missing ? `${name}: ${t("mask.missing")}` : name;
+  return `<li class="chip mask-chip" title="${esc(title)}"><span class="mask-name"><span class="mask-obj">${esc(m.object)}.</span><span>${esc(m.field)}</span></span>${missing ? missingNote() : ""}<button type="button" class="mask-x" data-i="${i}" aria-label="${esc(t("mask.remove", { col: name }))}" title="${esc(t("mask.remove", { col: name }))}">${icon("close")}</button></li>`;
 }
 
 function renderMasks() {
@@ -937,6 +944,7 @@ function openForm(c) {
   for (const op of OPS) $(`#c-${op.key}`).checked = !!c?.[op.field];
   $("#c-enabled").checked = c ? c.enabled : true;
   setMasks(c?.masks || []);
+  state.maskMissing = new Set();
   setMaskOpen(false);
   onTypeChange();
   state.formDirty = false;
@@ -1145,6 +1153,7 @@ for (const b of $$("[data-close]", dlg)) b.addEventListener("click", closeForm);
 dlg.addEventListener("close", () => {
   clearSecrets();
   state.masks = [];
+  state.maskMissing = new Set();
 });
 dlg.addEventListener("cancel", (e) => {
   e.preventDefault();
@@ -1168,7 +1177,8 @@ const MASK_PART_MAX = 200; // the server's limit for object and field
 // pick is the picker's state while it is open: the chosen columns by key (in
 // the order chosen), the last answer, a problem to show instead, and the rows
 // drawn, which the checkboxes point at by index.
-const pick = { sel: new Map(), res: null, problem: null, rows: [], seq: 0, timer: 0, first: true };
+// missing holds the keys of chosen columns the database last said it lacks.
+const pick = { sel: new Map(), res: null, problem: null, rows: [], seq: 0, timer: 0, first: true, missing: new Set() };
 
 function openPicker() {
   resetPicker();
@@ -1184,7 +1194,7 @@ function openPicker() {
 function resetPicker() {
   clearTimeout(pick.timer);
   pick.seq++;
-  Object.assign(pick, { sel: new Map(), res: null, problem: null, rows: [], first: true });
+  Object.assign(pick, { sel: new Map(), res: null, problem: null, rows: [], first: true, missing: new Set() });
   pickQ.value = "";
   pickManual.value = "";
   setManualError("");
@@ -1251,7 +1261,8 @@ async function searchColumns() {
   let res = null;
   let problem;
   try {
-    res = await api("POST", "api/columns", { ...testBody(), q: pickQ.value.trim() });
+    // The chosen columns go along: the answer says which match no column.
+    res = await api("POST", "api/columns", { ...testBody(), q: pickQ.value.trim(), masks: [...pick.sel.values()] });
     problem = columnsProblem(res);
   } catch (err) {
     problem = { text: t("pick.failed"), detail: err.localized, error: true };
@@ -1268,6 +1279,8 @@ async function searchColumns() {
 function showColumns(res, problem) {
   pick.res = res;
   pick.problem = problem;
+  // No "missing" in the answer means the server could not tell: mark none.
+  if (res) pick.missing = new Set((res.missing || []).map(maskKey));
   renderPick();
 }
 
@@ -1282,7 +1295,14 @@ function pickRow(c) {
   const i = pick.rows.push(c) - 1;
   const type = c.type ? `<small class="pick-type">${esc(c.type)}</small>` : "";
   return `<li><label class="pick-row" title="${esc(maskLabel(c))}"><input type="checkbox" data-i="${i}"${pick.sel.has(maskKey(c)) ? " checked" : ""}>
-    <span class="pick-name"><b>${esc(c.field)}</b> <span class="muted">${esc(c.object)}</span></span>${type}</label></li>`;
+    <span class="pick-name"><b>${esc(c.field)}</b> <span class="muted">${esc(c.object)}</span></span>${type}${pickMissing(c)}</label></li>`;
+}
+
+// pickMissing tells, inside the row (so in its accessible name too), that
+// the database has no such column.
+function pickMissing(c) {
+  if (!pick.missing.has(maskKey(c))) return "";
+  return `<small class="pick-missing">${icon("alert")}${esc(t("mask.missing"))}</small>`;
 }
 
 function pickGroup(title, list, all = "") {
@@ -1409,6 +1429,7 @@ $("#pick-form").addEventListener("submit", (e) => {
   if (pickManual.value.trim() && !addManual()) return;
   const before = state.masks.map(maskKey).join("\n");
   setMasks([...pick.sel.values()]);
+  state.maskMissing = new Set([...pick.missing].filter((k) => pick.sel.has(k)));
   if (state.masks.map(maskKey).join("\n") !== before) {
     state.formDirty = true;
     setFieldError("masks", "");
