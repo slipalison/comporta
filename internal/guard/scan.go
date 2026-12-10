@@ -1,0 +1,472 @@
+package guard
+
+import (
+	"slices"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/slipalison/comporta/internal/model"
+)
+
+// Scan is what the column-masking policy needs to know about one statement.
+// It reuses the classifier's lexer, so a region the database reads as code is
+// also code here.
+//
+// Names are collected generously on purpose: besides words and quoted
+// identifiers, the words inside string literals and comments count too. A
+// name hidden in a literal can still reach a column (JSON keys, dynamic SQL),
+// and if the lexer and the database ever disagreed on where a literal or a
+// comment ends, the name would still be seen. Over-matching only masks or
+// refuses more; under-matching would leak.
+type Scan struct {
+	db    model.DBType
+	toks  []token // code tokens: comments dropped, unicode escapes decoded
+	names map[string]bool
+}
+
+// Star is one * in the statement.
+type Star struct {
+	// Nested: inside ( [ or {, i.e. in a function call, subquery or array.
+	Nested bool
+	// Count: count(*) or count_big(*), which reads no column value.
+	Count bool
+	// Selection: a select-list star (or a TABLE statement), not a multiplication.
+	Selection bool
+	// Modifier is the ClickHouse keyword that follows (APPLY, EXCEPT,
+	// REPLACE, ...) or "".
+	Modifier string
+}
+
+// Ref is a qualified reference seen in the text: qualifier.name, with Name
+// "*" for a whole row (t.*).
+type Ref struct {
+	Qualifier, Name string
+	// Call: the name is called as a function (schema.func(...)).
+	Call bool
+}
+
+// ScanSQL lexes one statement for the masking policy.
+func ScanSQL(dbType model.DBType, query string) (*Scan, error) {
+	all, err := lexAll(dbType, query)
+	if err != nil {
+		return nil, err
+	}
+	s := &Scan{db: dbType, names: map[string]bool{}}
+	for i := 0; i < len(all); i++ {
+		t := all[i]
+		if t.unicode {
+			t.text, i = decodeUnicode(all, i)
+		}
+		s.addNames(t)
+		if t.kind != tkComment {
+			s.toks = append(s.toks, t)
+		}
+	}
+	return s, nil
+}
+
+// decodeUnicode decodes a PostgreSQL U&'...' token, honouring a UESCAPE 'c'
+// clause after it, and returns the index of the last token consumed.
+func decodeUnicode(all []token, i int) (string, int) {
+	esc := byte('\\')
+	next := i
+	if j := nextCode(all, i); j > 0 && all[j].kind == tkWord && all[j].text == "UESCAPE" {
+		if k := nextCode(all, j); k > 0 && all[k].kind == tkString && len(all[k].text) == 1 {
+			esc, next = all[k].text[0], k
+		}
+	}
+	return unescapeUnicode(all[i].text, esc), next
+}
+
+func nextCode(all []token, i int) int {
+	for j := i + 1; j < len(all); j++ {
+		if all[j].kind != tkComment {
+			return j
+		}
+	}
+	return -1
+}
+
+// unescapeUnicode turns \XXXX and \+XXXXXX (with esc instead of \) into the
+// characters they stand for; a doubled esc is the esc character itself.
+func unescapeUnicode(s string, esc byte) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != esc {
+			b.WriteByte(s[i])
+			continue
+		}
+		width := 4
+		start := i + 1
+		switch {
+		case i+1 < len(s) && s[i+1] == esc:
+			b.WriteByte(esc)
+			i++
+			continue
+		case i+1 < len(s) && s[i+1] == '+':
+			width, start = 6, i+2
+		}
+		if start+width > len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		r, err := strconv.ParseUint(s[start:start+width], 16, 32)
+		if err != nil || r > unicode.MaxRune {
+			b.WriteByte(s[i])
+			continue
+		}
+		b.WriteRune(rune(r)) // #nosec G115 -- bounded by unicode.MaxRune above
+		i = start + width - 1
+	}
+	return b.String()
+}
+
+func (s *Scan) addNames(t token) {
+	switch t.kind {
+	case tkWord:
+		s.names[strings.ToLower(t.text)] = true
+	case tkString, tkIdent, tkComment:
+		if whole := strings.ToLower(strings.TrimSpace(t.text)); whole != "" && utf8.RuneCountInString(whole) <= 256 {
+			s.names[whole] = true
+		}
+		for _, w := range literalWords(t.text) {
+			s.names[w] = true
+		}
+	}
+}
+
+// literalWords splits text into lower-case identifier-like words.
+func literalWords(text string) []string {
+	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return r != '_' && r != '$' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+}
+
+// Match returns, sorted, the names of set (lower case) that the statement
+// mentions anywhere: as a word, a quoted identifier, or a word inside a
+// literal or a comment.
+func (s *Scan) Match(set map[string]bool) []string {
+	var out []string
+	small, big := set, s.names
+	if len(big) < len(small) {
+		small, big = big, small
+	}
+	for n := range small {
+		if big[n] {
+			out = append(out, n)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// Calls returns the lower-case names called as functions: a word or a quoted
+// identifier followed by "(".
+func (s *Scan) Calls() []string {
+	var out []string
+	for _, i := range s.callIndexes() {
+		out = append(out, strings.ToLower(s.toks[i].text))
+	}
+	return out
+}
+
+// Call is a function call and its first argument, when that argument is a
+// plain name: a string literal or an identifier, optionally qualified
+// ('db.t', db.t; unquoted words upper case). Name is empty when the
+// argument is anything else.
+type Call struct {
+	Func, Name string
+}
+
+// CallArgs returns every call with its first argument (see Call).
+func (s *Scan) CallArgs() []Call {
+	var out []Call
+	for _, fn := range s.callIndexes() {
+		out = append(out, Call{Func: strings.ToLower(s.toks[fn].text), Name: s.plainArg(fn + 2)})
+	}
+	return out
+}
+
+func (s *Scan) callIndexes() []int {
+	var out []int
+	for i, t := range s.toks {
+		if (t.kind == tkWord || t.kind == tkIdent) && s.kind(i+1) == tkLParen {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// plainArg reads a name argument starting at i, or "".
+func (s *Scan) plainArg(i int) string {
+	var parts []string
+	for ; ; i += 2 {
+		k := s.kind(i)
+		if k != tkString && k != tkWord && k != tkIdent {
+			return ""
+		}
+		parts = append(parts, s.toks[i].text)
+		if s.kind(i+1) != tkDot {
+			break
+		}
+	}
+	if end := s.kind(i + 1); end != tkComma && end != tkRParen {
+		return ""
+	}
+	return strings.Join(parts, ".")
+}
+
+// Verb returns the statement's first code word, upper case, or "".
+func (s *Scan) Verb() string {
+	if len(s.toks) == 0 || s.toks[0].kind != tkWord {
+		return ""
+	}
+	return s.toks[0].text
+}
+
+// Words returns the code words, upper case, and quoted identifiers, as
+// written. String literals and comments are not included.
+func (s *Scan) Words() []string {
+	var out []string
+	for _, t := range s.toks {
+		if t.kind == tkWord || t.kind == tkIdent {
+			out = append(out, t.text)
+		}
+	}
+	return out
+}
+
+// Literals returns the content of every string literal.
+func (s *Scan) Literals() []string {
+	var out []string
+	for _, t := range s.toks {
+		if t.kind == tkString {
+			out = append(out, t.text)
+		}
+	}
+	return out
+}
+
+func (s *Scan) kind(i int) tokKind {
+	if i < 0 || i >= len(s.toks) {
+		return -1
+	}
+	return s.toks[i].kind
+}
+
+func (s *Scan) word(i int) string {
+	if s.kind(i) != tkWord {
+		return ""
+	}
+	return s.toks[i].text
+}
+
+// Stars lists every * of the statement. A TABLE statement (TABLE users, as
+// MySQL and PostgreSQL allow, also inside a subquery or after UNION) reads
+// like SELECT * and is reported as a selection star too.
+func (s *Scan) Stars() []Star {
+	var out []Star
+	depth := 0
+	for i, t := range s.toks {
+		switch t.kind {
+		case tkLParen, tkLBracket:
+			depth++
+		case tkRParen, tkRBracket:
+			depth = max(depth-1, 0)
+		case tkStar:
+			out = append(out, Star{
+				Nested:    depth > 0,
+				Count:     s.isCountStar(i),
+				Selection: s.isSelectionStar(i),
+				Modifier:  starModifier(s.word(i + 1)),
+			})
+		case tkWord:
+			if s.isTableStatement(i) {
+				out = append(out, Star{Nested: depth > 0, Selection: true})
+			}
+		}
+	}
+	return out
+}
+
+func (s *Scan) isCountStar(i int) bool {
+	w := s.word(i - 2)
+	return s.kind(i-1) == tkLParen && s.kind(i+1) == tkRParen && (w == "COUNT" || w == "COUNT_BIG")
+}
+
+// Keywords after which a * is a select-list star.
+var starBefore = map[string]bool{"SELECT": true, "DISTINCT": true, "ALL": true, "RETURNING": true, "OUTPUT": true}
+
+// Star modifiers (ClickHouse * APPLY/EXCEPT/REPLACE, DuckDB-style EXCLUDE,
+// RENAME, LIKE): they change which columns a star returns or what they hold.
+var starModifiers = map[string]bool{
+	"APPLY": true, "EXCEPT": true, "REPLACE": true, "EXCLUDE": true, "RENAME": true, "LIKE": true, "ILIKE": true,
+}
+
+// Keywords that can follow a select-list star but never a multiplication
+// (besides the star modifiers).
+var starAfter = map[string]bool{
+	"FROM": true, "INTO": true, "FOR": true, "WHERE": true, "UNION": true,
+	"INTERSECT": true, "MINUS": true, "ORDER": true, "GROUP": true, "LIMIT": true, "FETCH": true,
+	"OFFSET": true, "WINDOW": true, "HAVING": true, "SETTINGS": true, "FORMAT": true,
+}
+
+// isSelectionStar tells a select-list star from a multiplication by its
+// neighbours. When in doubt it says selection: that only refuses more.
+func (s *Scan) isSelectionStar(i int) bool {
+	switch s.kind(i - 1) {
+	case tkComma, tkLParen, tkLBracket, tkDot, -1:
+		return true
+	case tkWord:
+		if starBefore[s.toks[i-1].text] {
+			return true
+		}
+	}
+	switch s.kind(i + 1) {
+	case tkComma, tkRParen, tkRBracket, tkSemicolon, -1:
+		return true
+	case tkWord:
+		w := s.toks[i+1].text
+		return starAfter[w] || starModifiers[w]
+	}
+	return false
+}
+
+func starModifier(next string) string {
+	if starModifiers[next] {
+		return next
+	}
+	return ""
+}
+
+// Keywords before TABLE that make it part of DDL or a command, not a TABLE
+// statement.
+var tableAfter = map[string]bool{
+	"CREATE": true, "TEMPORARY": true, "TEMP": true, "UNLOGGED": true, "GLOBAL": true, "LOCAL": true,
+	"FOREIGN": true, "EXTERNAL": true, "REPLACE": true, "ALTER": true, "DROP": true, "TRUNCATE": true,
+	"LOCK": true, "INTO": true, "RENAME": true, "ANALYZE": true, "OPTIMIZE": true, "CHECK": true,
+	"REPAIR": true, "FLUSH": true, "SHOW": true, "ON": true, "ATTACH": true, "DETACH": true,
+	"EXISTS": true, "CHECKSUM": true, "DESCRIBE": true, "DESC": true, "UNDROP": true,
+}
+
+// isTableStatement reports a TABLE keyword that reads a whole table
+// (TABLE users, also after UNION, inside a subquery or after INSERT INTO t).
+// Any TABLE that is not plainly DDL counts: a false match only refuses more.
+func (s *Scan) isTableStatement(i int) bool {
+	if s.toks[i].text != "TABLE" || s.kind(i+1) == tkLParen || s.kind(i-1) == tkDot {
+		return false
+	}
+	return s.kind(i-1) != tkWord || !tableAfter[s.toks[i-1].text]
+}
+
+// Compound returns the set operators the statement uses (UNION, INTERSECT,
+// EXCEPT, MINUS), upper case. ClickHouse's "* EXCEPT (col)" is not one.
+func (s *Scan) Compound() []string {
+	var out []string
+	for i, t := range s.toks {
+		if t.kind != tkWord || s.kind(i-1) == tkDot || s.kind(i-1) == tkStar {
+			continue
+		}
+		switch t.text {
+		case "UNION", "INTERSECT", "EXCEPT", "MINUS":
+			if !slices.Contains(out, t.text) {
+				out = append(out, t.text)
+			}
+		}
+	}
+	return out
+}
+
+// HasSequence reports whether the code words appear one right after the
+// other, e.g. HasSequence("FOR", "JSON").
+func (s *Scan) HasSequence(words ...string) bool {
+	for i := 0; i+len(words) <= len(s.toks); i++ {
+		ok := true
+		for j, w := range words {
+			if s.word(i+j) != w {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+// Refs returns the qualified references (a.b and a.*) in the text, with
+// the qualifier and the name lower case. In a.b.c only b.c is returned.
+func (s *Scan) Refs() []Ref {
+	var out []Ref
+	for i, t := range s.toks {
+		if t.kind != tkDot || i == 0 {
+			continue
+		}
+		q := s.toks[i-1]
+		if q.kind != tkWord && q.kind != tkIdent {
+			continue
+		}
+		switch n := s.kind(i + 1); n {
+		case tkWord, tkIdent:
+			out = append(out, Ref{Qualifier: strings.ToLower(q.text), Name: strings.ToLower(s.toks[i+1].text),
+				Call: s.kind(i+2) == tkLParen})
+		case tkStar:
+			out = append(out, Ref{Qualifier: strings.ToLower(q.text), Name: "*"})
+		}
+	}
+	return out
+}
+
+// Keywords that can follow a table name or alias without being an alias
+// followed by a column list.
+var notAlias = map[string]bool{
+	"WHERE": true, "ON": true, "USING": true, "AND": true, "OR": true, "NOT": true, "IN": true,
+	"EXISTS": true, "VALUES": true, "SELECT": true, "SET": true, "WITH": true, "LATERAL": true,
+	"RETURNING": true, "TABLESAMPLE": true, "SYSTEM": true, "BERNOULLI": true, "JOIN": true,
+	"FROM": true, "AS": true, "DEFAULT": true, "OVERRIDING": true, "PARTITION": true,
+}
+
+// AliasColumnList reports whether one of the objects (lower-case names) is
+// given an alias with a column list, as in "FROM users AS u(a, b, c)". The
+// list renames the columns by position without naming them, so masked
+// columns could come out under other names.
+func (s *Scan) AliasColumnList(objects map[string]bool) bool {
+	for i, t := range s.toks {
+		if (t.kind != tkWord && t.kind != tkIdent) || !objects[strings.ToLower(t.text)] {
+			continue
+		}
+		j := i + 1
+		if s.word(j) == "AS" {
+			j++
+		}
+		alias := s.kind(j) == tkIdent || (s.kind(j) == tkWord && !notAlias[s.toks[j].text])
+		if alias && s.kind(j+1) == tkLParen {
+			return true
+		}
+	}
+	return false
+}
+
+// MaterializedTarget returns the lower-case name after TO in a ClickHouse
+// "CREATE MATERIALIZED VIEW v TO target AS SELECT ...", or "".
+func (s *Scan) MaterializedTarget() string {
+	for i, t := range s.toks {
+		if t.kind == tkWord && t.text == "AS" {
+			return ""
+		}
+		if t.kind != tkWord || t.text != "TO" {
+			continue
+		}
+		name := ""
+		for j := i + 1; s.kind(j) == tkWord || s.kind(j) == tkIdent || s.kind(j) == tkDot; j++ {
+			if s.kind(j) != tkDot {
+				name = strings.ToLower(s.toks[j].text)
+			}
+		}
+		return name
+	}
+	return ""
+}

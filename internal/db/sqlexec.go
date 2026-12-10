@@ -39,6 +39,9 @@ type Result struct {
 	Truncated    bool     `json:"truncated,omitempty"`
 	RowsAffected *int64   `json:"rows_affected,omitempty"`
 	Committed    *bool    `json:"committed,omitempty"`
+	// Masked names the result columns whose values were replaced by
+	// pseudonyms (see Connection.Masks).
+	Masked []string `json:"masked,omitempty"`
 }
 
 type SQLRequest struct {
@@ -59,12 +62,24 @@ type querier interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
+// executor is a pool or one connection of it (*sql.DB, *sql.Conn).
+type executor interface {
+	querier
+	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
+}
+
 // RunSQL executes one statement. On transactional engines it runs inside a
 // transaction, and reads are always rolled back (READ ONLY where the engine
 // offers it), so a write hidden inside a "read" cannot persist even if the
 // classifier missed it. ClickHouse has no transactions: its reads run with
 // the server setting readonly=1 instead.
 func RunSQL(ctx context.Context, pool *sql.DB, dbType model.DBType, req SQLRequest) (*Result, error) {
+	return runOn(ctx, pool, dbType, req)
+}
+
+// runOn is RunSQL on a pool or on one connection (masking describes the
+// statement on the connection that then runs it).
+func runOn(ctx context.Context, pool executor, dbType model.DBType, req SQLRequest) (*Result, error) {
 	if !dbType.Transactional() {
 		return runWithoutTx(ctx, pool, req)
 	}
@@ -85,23 +100,30 @@ func RunSQL(ctx context.Context, pool *sql.DB, dbType model.DBType, req SQLReque
 		}
 	}
 	res, err := execute(ctx, tx, req)
-	if err != nil {
+	switch {
+	case err != nil:
 		return nil, err
+	case !req.Write:
+		return res, nil
 	}
-	if req.Write {
-		committed := false
-		if !req.DryRun {
-			if err := tx.Commit(); err != nil {
-				return nil, err
-			}
-			committed = true
+	return commitWrite(tx, req, res)
+}
+
+// commitWrite commits a write, or leaves it to the deferred rollback for a
+// dry run, and says which in the result.
+func commitWrite(tx *sql.Tx, req SQLRequest, res *Result) (*Result, error) {
+	committed := false
+	if !req.DryRun {
+		if err := tx.Commit(); err != nil {
+			return nil, err
 		}
-		res.Committed = &committed
+		committed = true
 	}
+	res.Committed = &committed
 	return res, nil
 }
 
-func runWithoutTx(ctx context.Context, pool *sql.DB, req SQLRequest) (*Result, error) {
+func runWithoutTx(ctx context.Context, pool querier, req SQLRequest) (*Result, error) {
 	if req.DryRun {
 		return nil, ErrNoDryRun
 	}

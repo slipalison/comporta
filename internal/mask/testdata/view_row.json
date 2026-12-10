@@ -1,0 +1,17 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Seq Scan",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Relation Name": "users",
+      "Schema": "public",
+      "Alias": "users",
+      "Startup Cost": 0.00,
+      "Total Cost": 17.88,
+      "Plan Rows": 630,
+      "Plan Width": 32,
+      "Output": ["row_to_json(ROW(users.id, users.name, users.cpf))"]
+    }
+  }
+]

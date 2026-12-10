@@ -59,6 +59,23 @@ What they check, besides the happy path:
 
 Remove the containers afterwards with `docker rm -f ct-redis ct-clickhouse ct-oracle`.
 
+## Column masking, live
+
+`internal/mcpsrv/mask_live_test.go` runs each engine's masking cases when
+`COMPORTA_TEST_MASK_<DB>` holds a connection string (`POSTGRES`,
+`SQLSERVER`, `MYSQL`, `MARIADB`, `CLICKHOUSE`, `ORACLE`; examples at the top
+of the file). Each test creates and drops its own tables, views, routines
+and synonyms, so point it at a scratch database, as a user that may create
+them. It masks `users.cpf` and fails as soon as a stored value appears in
+any response, besides checking which columns come back masked and which
+commands are refused (`MASKED: ...`). Two databases at a time are enough;
+SQL Server wants about 1.5 GB and Oracle about 2 GB.
+
+```bash
+COMPORTA_TEST_MASK_POSTGRES='postgres://postgres:pass@127.0.0.1:15434/postgres?sslmode=disable' \
+go test ./internal/mcpsrv/ -run LiveMask -v
+```
+
 ## Microsoft Entra ID, live
 
 There is no Azure tenant in these tests. The Entra side is `internal/entramock`, a local TLS stand-in for the endpoints MSAL calls (`login.microsoftonline.com`): it checks the client credentials grant (tenant, client id, scope, secret or signed certificate assertion), answers with Entra's `AADSTS` errors, and issues whatever token the test chooses. Real servers in Docker accept that token as the password, over TLS with certificates signed by a throwaway CA that the client verifies.
