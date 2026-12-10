@@ -177,8 +177,8 @@ func TestMaskedChosenValueNeverMatchesStoredToken(t *testing.T) {
 		s, _ := res.Rows[0][0].(string)
 		return s
 	}
-	real := stored("SELECT cpf FROM users WHERE id = 1")
-	failIf(t, real != stored("SELECT doc FROM v_users WHERE id = 1"), "a view keeps the column's token")
+	storedToken := stored("SELECT cpf FROM users WHERE id = 1")
+	failIf(t, storedToken != stored("SELECT doc FROM v_users WHERE id = 1"), "a view keeps the column's token")
 	for _, q := range []string{
 		"SELECT '111.111.111-11' AS cpf FROM users WHERE id = 1",
 		"SELECT cpf FROM (SELECT '111.111.111-11' AS cpf FROM users) WHERE 1",
@@ -188,6 +188,6 @@ func TestMaskedChosenValueNeverMatchesStoredToken(t *testing.T) {
 	} {
 		got := stored(q)
 		failIf(t, got != mask.DerivedValue, "%s: want %q, got %s", q, mask.DerivedValue, got)
-		failIf(t, got == real, "%s: a chosen value got the stored token %s", q, got)
+		failIf(t, got == storedToken, "%s: a chosen value got the stored token %s", q, got)
 	}
 }
