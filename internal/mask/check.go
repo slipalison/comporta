@@ -193,6 +193,10 @@ type Statement struct {
 	Cites []string
 	// CitesTainted: it names an object the gateway cannot see through.
 	CitesTainted bool
+	// Routines: the routines it names that read masked data (and synonyms
+	// of them). PostgreSQL may fold an IMMUTABLE one into a constant, so
+	// its plan does not show what it returns.
+	Routines []string
 	// RowRisk: it builds whole rows or renames columns by position over a
 	// marked object (a * in a function or subquery, FOR JSON/XML, an alias
 	// column list), so masked values can come out without being named.
@@ -207,6 +211,7 @@ func (c *Catalog) Analyze(sc *guard.Scan) *Statement {
 	st.StarOverMarked = len(st.Cites) > 0 && selectionStar(sc)
 	st.Mentions = sc.MatchOutsideExcept(st.Fields)
 	st.CitesTainted = len(sc.Match(c.Tainted)) > 0
+	st.Routines = sc.Match(c.routines)
 	if len(st.Cites) > 0 {
 		st.RowRisk = nestedSelectionStar(sc) || sc.HasSequence("FOR", "JSON") || sc.HasSequence("FOR", "XML") ||
 			sc.AliasColumnList(c.Marked)
@@ -385,8 +390,8 @@ func (c *Catalog) checkWrite(an guard.Analysis, st *Statement) error {
 	if t := st.Scan.Match(c.Tainted); len(t) > 0 && c.DB != model.Postgres {
 		return refuse("a write that reads %s, whose masked data the gateway cannot follow (or whose definition it cannot read), could store it where it is no longer masked. Read the base tables directly, without the masked columns.", list(t))
 	}
-	if r := st.Scan.Match(c.routines); len(r) > 0 && c.DB != model.Postgres {
-		return refuse("a write that reads %s, a routine that returns masked data, could store it where it is no longer masked, and %s does not show what a routine returns. Read the tables directly, without the masked columns.", list(r), c.DB.Info().Label)
+	if len(st.Routines) > 0 {
+		return refuse("a write that calls %s, a routine that returns masked data, could store it where it is no longer masked; the gateway cannot see what a routine returns (PostgreSQL may even fold its call into a constant). Read the tables directly, without the masked columns.", list(st.Routines))
 	}
 	if targets := st.Scan.MatchBeforeSelect(c.Marked); len(targets) > 0 && slices.Contains(an.Ops, model.OpDDL) {
 		return refuse("DDL on %s is not allowed: it has masked columns (or reads them), and changing it (renaming, altering, indexing, granting) could drop or bypass their protection. Creating a new table or view from its unmasked columns works.", list(targets))

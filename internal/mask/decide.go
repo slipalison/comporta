@@ -106,7 +106,7 @@ func (d Decision) Families() []Family {
 // upper(cpf) is masked (see PlanTaint).
 func (c *Catalog) unknownMasked(st *Statement, o Origin) bool {
 	mention := len(st.Mentions) > 0 && c.DB != model.Postgres
-	return st.Fields[key(o.Name)] || mention || st.RowRisk || st.CitesTainted
+	return st.Fields[key(o.Name)] || mention || st.RowRisk || st.CitesTainted || len(st.Routines) > 0
 }
 
 // MaskedNames returns the names of the masked columns.
