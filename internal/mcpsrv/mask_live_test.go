@@ -410,6 +410,8 @@ func TestLiveMaskClickHouse(t *testing.T) {
 		"SELECT * FROM m_users":                         {"cpf"},
 		"SELECT name, count() FROM users GROUP BY name": nil,
 		"SELECT * FROM users FORMAT JSONEachRow":        {"cpf"},
+		"SELECT * EXCEPT (name) FROM users":             {"cpf"},
+		"SELECT * EXCEPT (cpf) FROM users":              nil,
 	})
 	l.expectRefused("sql_query", map[string]string{
 		"SELECT cpf FROM users":                                                 "cpf is masked",
@@ -421,7 +423,7 @@ func TestLiveMaskClickHouse(t *testing.T) {
 		"SELECT doc FROM v_doc":                                                 "v_doc derives from masked",
 		"SELECT dictGet('d_users', concat('c', 'pf'), toUInt64(1))":             "dictget() reads",
 		"SELECT dictGet(concat('d_u', 'sers'), concat('c', 'pf'), toUInt64(1))": "plain name",
-		"SELECT * EXCEPT (name) FROM users":                                     "* EXCEPT over users",
+		"SELECT * REPLACE (upper(name) AS name) FROM users":                     "* REPLACE over users",
 		"SELECT * FROM d_users":                                                 "d_users derives from masked",
 		"SELECT * FROM merge(currentDatabase(), '^users$')":                     "merge() is not available",
 		"SELECT * FROM (SELECT * FROM users)":                                   "a * inside parentheses",
