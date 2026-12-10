@@ -62,14 +62,14 @@ func pgConnOf(dc any) (*pgconn.PgConn, error) {
 // pgDescribe prepares the statement (PostgreSQL parses and plans it without
 // running it) and maps each result column's table OID and attribute number
 // to names.
-func (s *session) pgDescribe(query string) ([]mask.Origin, error) {
+func (s *session) pgDescribe(ctx context.Context, query string) ([]mask.Origin, error) {
 	var fields []pgconn.FieldDescription
 	err := s.conn.Raw(func(dc any) error {
 		pc, err := pgConnOf(dc)
 		if err != nil {
 			return err
 		}
-		sd, err := pc.Prepare(s.ctx, "", query, nil)
+		sd, err := pc.Prepare(ctx, "", query, nil)
 		if err != nil {
 			return err
 		}
@@ -79,7 +79,7 @@ func (s *session) pgDescribe(query string) ([]mask.Origin, error) {
 	if err != nil {
 		return nil, err
 	}
-	rels, err := s.pgRelations(fields)
+	rels, err := s.pgRelations(ctx, fields)
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +175,7 @@ func (c *oidCache) store(rels map[uint32]*pgRel) {
 	}
 }
 
-func (s *session) pgRelations(fields []pgconn.FieldDescription) (map[uint32]*pgRel, error) {
+func (s *session) pgRelations(ctx context.Context, fields []pgconn.FieldDescription) (map[uint32]*pgRel, error) {
 	var oids []uint32
 	for _, f := range fields {
 		if f.TableOID != 0 {
@@ -186,7 +186,7 @@ func (s *session) pgRelations(fields []pgconn.FieldDescription) (map[uint32]*pgR
 	if len(missing) == 0 {
 		return found, nil
 	}
-	read, err := s.readPgRelations(missing)
+	read, err := s.readPgRelations(ctx, missing)
 	if err != nil {
 		return nil, err
 	}
@@ -197,12 +197,12 @@ func (s *session) pgRelations(fields []pgconn.FieldDescription) (map[uint32]*pgR
 	return found, nil
 }
 
-func (s *session) readPgRelations(oids []uint32) (map[uint32]*pgRel, error) {
+func (s *session) readPgRelations(ctx context.Context, oids []uint32) (map[uint32]*pgRel, error) {
 	list := make([]string, len(oids))
 	for i, oid := range oids {
 		list[i] = strconv.FormatUint(uint64(oid), 10)
 	}
-	rows, err := s.conn.QueryContext(s.ctx, pgRelsQuery, strings.Join(list, ","))
+	rows, err := s.conn.QueryContext(ctx, pgRelsQuery, strings.Join(list, ","))
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +231,7 @@ func (s *session) readPgRelations(oids []uint32) (map[uint32]*pgRel, error) {
 // is prepared under a fixed name and explained with EXECUTE, so the
 // statement text is never pasted into another statement. Nothing runs: the
 // plan is read inside a read-only transaction that is rolled back.
-func (s *session) pgExplain(query string, nargs int) ([]byte, error) {
+func (s *session) pgExplain(ctx context.Context, query string, nargs int) ([]byte, error) {
 	if nargs > maxExplainParams {
 		return nil, fmt.Errorf("more than %d parameters", maxExplainParams)
 	}
@@ -241,11 +241,11 @@ func (s *session) pgExplain(query string, nargs int) ([]byte, error) {
 		if err != nil {
 			return err
 		}
-		if _, err := pc.Prepare(s.ctx, pgProbe, query, nil); err != nil {
+		if _, err := pc.Prepare(ctx, pgProbe, query, nil); err != nil {
 			return err
 		}
-		defer func() { _ = pc.Deallocate(context.WithoutCancel(s.ctx), pgProbe) }()
-		out, err = pgExplainIn(s.ctx, pc, pgExplainStmts[nargs])
+		defer func() { _ = pc.Deallocate(context.WithoutCancel(ctx), pgProbe) }()
+		out, err = pgExplainIn(ctx, pc, pgExplainStmts[nargs])
 		return err
 	})
 	return out, err

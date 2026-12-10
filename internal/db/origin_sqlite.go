@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"errors"
 
 	sqlite "modernc.org/sqlite"
@@ -16,7 +17,7 @@ type columnInfoer interface {
 
 // sqliteDescribe compiles the statement without running it and reads each
 // result column's source table and column (SQLite resolves views itself).
-func (s *session) sqliteDescribe(query string) ([]mask.Origin, error) {
+func (s *session) sqliteDescribe(ctx context.Context, query string) ([]mask.Origin, error) {
 	var info []sqlite.ColumnInfo
 	err := s.conn.Raw(func(dc any) error {
 		ci, ok := dc.(columnInfoer)
@@ -31,11 +32,11 @@ func (s *session) sqliteDescribe(query string) ([]mask.Origin, error) {
 		return nil, err
 	}
 	out := make([]mask.Origin, len(info))
-	real := map[[2]string]bool{}
+	realTables := map[[2]string]bool{}
 	for i, c := range info {
 		known := c.TableName != "" && c.OriginName != ""
 		if known {
-			if known, err = s.sqliteRealTable(real, c.DatabaseName, c.TableName); err != nil {
+			if known, err = s.sqliteRealTable(ctx, realTables, c.DatabaseName, c.TableName); err != nil {
 				return nil, err
 			}
 		}
@@ -48,13 +49,13 @@ func (s *session) sqliteDescribe(query string) ([]mask.Origin, error) {
 // schema. SQLite also reports table-valued functions as origins
 // (json_each(json_object('a', cpf)) has origin json_each.value), whose
 // columns can hold anything: those have no origin.
-func (s *session) sqliteRealTable(seen map[[2]string]bool, schema, table string) (bool, error) {
+func (s *session) sqliteRealTable(ctx context.Context, seen map[[2]string]bool, schema, table string) (bool, error) {
 	k := [2]string{schema, table}
 	if v, ok := seen[k]; ok {
 		return v, nil
 	}
 	var n int
-	err := s.conn.QueryRowContext(s.ctx, sqliteTableQuery, schema, table).Scan(&n)
+	err := s.conn.QueryRowContext(ctx, sqliteTableQuery, schema, table).Scan(&n)
 	seen[k] = n > 0
 	return n > 0, err
 }

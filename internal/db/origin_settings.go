@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -53,14 +54,14 @@ var lexerSettings = map[model.DBType]lexerSetting{
 // columns when the server would read statements differently from the
 // gateway. It runs on the connection the statement will use, every time:
 // a role or database default can change a new connection's settings.
-func (s *session) checkLexerSettings() error {
+func (s *session) checkLexerSettings(ctx context.Context) error {
 	ls, ok := lexerSettings[s.dbType]
 	if !ok {
 		return nil
 	}
 	var v sql.NullString
-	if err := s.conn.QueryRowContext(s.ctx, ls.query).Scan(&v); err != nil {
-		if errors.Is(err, s.ctx.Err()) {
+	if err := s.conn.QueryRowContext(ctx, ls.query).Scan(&v); err != nil {
+		if errors.Is(err, ctx.Err()) {
 			return err
 		}
 		return &mask.Refusal{Reason: fmt.Sprintf("the gateway could not read the server settings that decide how statements are read (%v), so it cannot check statements on this connection with masked columns.", hideError(err))}

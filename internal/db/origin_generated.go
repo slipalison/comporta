@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 
@@ -36,13 +37,13 @@ const sqliteGeneratedQuery = `SELECT name FROM pragma_table_xinfo(?) WHERE hidde
 
 // generatedRules masks the generated columns computed from masked columns
 // of their table (see mask.GeneratedRules).
-func (s *session) generatedRules(pol *mask.Policy) ([]mask.Rule, error) {
+func (s *session) generatedRules(ctx context.Context, pol *mask.Policy) ([]mask.Rule, error) {
 	var gens []mask.Generated
 	var err error
 	if s.dbType == model.SQLite {
-		gens, err = s.sqliteGenerated(pol)
+		gens, err = s.sqliteGenerated(ctx, pol)
 	} else {
-		gens, err = s.readGenerated(generatedQueries[s.dbType])
+		gens, err = s.readGenerated(ctx, generatedQueries[s.dbType])
 	}
 	if err != nil {
 		return nil, err
@@ -50,8 +51,8 @@ func (s *session) generatedRules(pol *mask.Policy) ([]mask.Rule, error) {
 	return mask.GeneratedRules(s.dbType, pol, gens), nil
 }
 
-func (s *session) readGenerated(q string) ([]mask.Generated, error) {
-	rows, err := s.conn.QueryContext(s.ctx, q)
+func (s *session) readGenerated(ctx context.Context, q string) ([]mask.Generated, error) {
+	rows, err := s.conn.QueryContext(ctx, q)
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) && pe.Code == "42703" {
 		return nil, nil // PostgreSQL before 12: no attgenerated, no generated columns
@@ -75,10 +76,10 @@ func (s *session) readGenerated(q string) ([]mask.Generated, error) {
 	return out, rows.Err()
 }
 
-func (s *session) sqliteGenerated(pol *mask.Policy) ([]mask.Generated, error) {
+func (s *session) sqliteGenerated(ctx context.Context, pol *mask.Policy) ([]mask.Generated, error) {
 	var out []mask.Generated
 	for table := range pol.Tables() {
-		cols, err := s.sqliteGeneratedOf(table)
+		cols, err := s.sqliteGeneratedOf(ctx, table)
 		if err != nil {
 			return nil, err
 		}
@@ -89,8 +90,8 @@ func (s *session) sqliteGenerated(pol *mask.Policy) ([]mask.Generated, error) {
 	return out, nil
 }
 
-func (s *session) sqliteGeneratedOf(table string) ([]string, error) {
-	rows, err := s.conn.QueryContext(s.ctx, sqliteGeneratedQuery, table)
+func (s *session) sqliteGeneratedOf(ctx context.Context, table string) ([]string, error) {
+	rows, err := s.conn.QueryContext(ctx, sqliteGeneratedQuery, table)
 	if err != nil {
 		return nil, err
 	}

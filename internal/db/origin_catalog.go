@@ -151,39 +151,39 @@ func MaskCatalog(ctx context.Context, pool *sql.DB, dbType model.DBType, pol *ma
 		return nil, err
 	}
 	defer s.close()
-	return s.catalog(pol)
+	return s.catalog(ctx, pol)
 }
 
-func (s *session) catalog(pol *mask.Policy) (*mask.Catalog, error) {
+func (s *session) catalog(ctx context.Context, pol *mask.Policy) (*mask.Catalog, error) {
 	fp := pol.Fingerprint()
 	cat, gen := cachedCatalog(s.pool, fp)
 	if cat != nil {
 		return cat, nil
 	}
-	pol = s.resolveSchemas(pol)
+	pol = s.resolveSchemas(ctx, pol)
 	if s.dbType == model.Postgres {
-		inherited, err := pgInherited(s.ctx, s.conn, pol)
+		inherited, err := pgInherited(ctx, s.conn, pol)
 		if err != nil {
 			return nil, err
 		}
 		pol = pol.With(inherited)
 	}
-	generated, err := s.generatedRules(pol)
+	generated, err := s.generatedRules(ctx, pol)
 	if err != nil {
 		return nil, err
 	}
 	pol = pol.With(generated)
-	objs, err := catalogObjects(s.ctx, s.conn, s.dbType)
+	objs, err := catalogObjects(ctx, s.conn, s.dbType)
 	if err != nil {
 		return nil, err
 	}
 	cat = mask.BuildCatalog(s.dbType, pol, objs).WithComputed(generated)
 	if s.dbType.MaskMode() == model.MaskOrigin {
-		rules, computed, failed := s.deriveViews(cat)
+		rules, computed, failed := s.deriveViews(ctx, cat)
 		cat = cat.WithDerived(rules).WithComputed(computed)
 		cat.Taint(failed...)
 	} else {
-		cat = cat.WithHolders(s.holders(cat.FieldNames()))
+		cat = cat.WithHolders(s.holders(ctx, cat.FieldNames()))
 	}
 	storeCatalog(s.pool, fp, cat, gen)
 	return cat, nil
@@ -206,14 +206,14 @@ var schemaTableQueries = map[model.DBType]string{
 // calls every table's schema "main", SQL Server "dbo") would otherwise make
 // the rule match nothing and silently drop the protection; without it, the
 // rule matches the table in any schema. SQLite ignores schemas altogether.
-func (s *session) resolveSchemas(pol *mask.Policy) *mask.Policy {
+func (s *session) resolveSchemas(ctx context.Context, pol *mask.Policy) *mask.Policy {
 	q := schemaTableQueries[s.dbType]
 	if q == "" {
 		return pol.Unqualified(nil)
 	}
 	return pol.Unqualified(func(r mask.Rule) bool {
 		var n int64
-		err := s.conn.QueryRowContext(s.ctx, q, r.Schema, r.Table).Scan(&n)
+		err := s.conn.QueryRowContext(ctx, q, r.Schema, r.Table).Scan(&n)
 		return err != nil || n == 0
 	})
 }
@@ -355,10 +355,10 @@ func inheritanceTree(edges []pgEdge, r mask.Rule) []relRef {
 // values, by describing each view with the engine's own origin tracking. A
 // view that cannot be described is returned in failed, to be treated as
 // fully masked.
-func (s *session) deriveViews(cat *mask.Catalog) (rules, computed []mask.Rule, failed []string) {
+func (s *session) deriveViews(ctx context.Context, cat *mask.Catalog) (rules, computed []mask.Rule, failed []string) {
 	d := &deriver{session: s, cat: cat, done: map[string][]mask.Rule{}, busy: map[string]bool{}, computed: map[mask.Rule]bool{}}
 	for _, v := range cat.Views {
-		r, err := d.view(v)
+		r, err := d.view(ctx, v)
 		if err != nil {
 			failed = append(failed, v.Name)
 			continue
@@ -387,7 +387,7 @@ var errViewCycle = errors.New("views depend on each other in a cycle")
 
 // view derives one view, after the views its columns come from (PostgreSQL
 // reports a view over a view as the inner view's column).
-func (d *deriver) view(v mask.Object) ([]mask.Rule, error) {
+func (d *deriver) view(ctx context.Context, v mask.Object) ([]mask.Rule, error) {
 	k := guard.Fold(v.Name)
 	if r, ok := d.done[k]; ok {
 		return r, nil
@@ -397,13 +397,13 @@ func (d *deriver) view(v mask.Object) ([]mask.Rule, error) {
 	}
 	d.busy[k] = true
 	defer delete(d.busy, k)
-	origins, err := d.describeView(v)
+	origins, err := d.describeView(ctx, v)
 	if err != nil {
 		return nil, err
 	}
 	var out []mask.Rule
 	for _, o := range origins {
-		masked, straight, err := d.originMasked(o)
+		masked, straight, err := d.originMasked(ctx, o)
 		if err != nil {
 			return nil, err
 		}
@@ -422,21 +422,21 @@ func (d *deriver) view(v mask.Object) ([]mask.Rule, error) {
 // describeView describes a view's columns. PostgreSQL reports a view as
 // the origin of its own columns, so its definition is described instead;
 // SQL Server and SQLite resolve views to their base tables themselves.
-func (d *deriver) describeView(v mask.Object) ([]mask.Origin, error) {
+func (d *deriver) describeView(ctx context.Context, v mask.Object) ([]mask.Origin, error) {
 	switch d.dbType {
 	case model.Postgres:
-		return d.describe(v.Definition, nil)
+		return d.describe(ctx, v.Definition, nil)
 	case model.SQLServer:
-		return d.describe("SELECT * FROM "+mssqlQuote(v.Schema)+"."+mssqlQuote(v.Name), nil)
+		return d.describe(ctx, "SELECT * FROM "+mssqlQuote(v.Schema)+"."+mssqlQuote(v.Name), nil)
 	}
-	return d.describe("SELECT * FROM "+sqliteQuote(v.Name), nil)
+	return d.describe(ctx, "SELECT * FROM "+sqliteQuote(v.Name), nil)
 }
 
 // originMasked decides one column of a view's definition: no origin (an
 // expression, a set operation) counts as masked, since the view is known to
 // read masked data. straight: the column passes a masked column through
 // unchanged (its values are stored ones, see mask.FromColumn).
-func (d *deriver) originMasked(o mask.Origin) (masked, straight bool, err error) {
+func (d *deriver) originMasked(ctx context.Context, o mask.Origin) (masked, straight bool, err error) {
 	if !o.Known {
 		return true, false, nil
 	}
@@ -451,7 +451,7 @@ func (d *deriver) originMasked(o mask.Origin) (masked, straight bool, err error)
 	if !ok {
 		return false, false, nil
 	}
-	rules, err := d.view(inner)
+	rules, err := d.view(ctx, inner)
 	if err != nil {
 		return false, false, err
 	}
@@ -488,7 +488,7 @@ var holderQueries = map[model.DBType]string{
 
 // holders reads, for each masked name, the objects that have a column with
 // that name; nil when they cannot be read (every match is then ambiguous).
-func (s *session) holders(names []string) map[string][]string {
+func (s *session) holders(ctx context.Context, names []string) map[string][]string {
 	q := holderQueries[s.dbType]
 	if q == "" {
 		return nil
@@ -496,7 +496,7 @@ func (s *session) holders(names []string) map[string][]string {
 	out := map[string][]string{}
 	total := 0
 	for _, n := range names {
-		objs, err := s.holdersOf(q, n)
+		objs, err := s.holdersOf(ctx, q, n)
 		total += len(objs)
 		if err != nil || total > maxCatalogObjects {
 			return nil
@@ -506,8 +506,8 @@ func (s *session) holders(names []string) map[string][]string {
 	return out
 }
 
-func (s *session) holdersOf(q, name string) ([]string, error) {
-	rows, err := s.conn.QueryContext(s.ctx, q, name)
+func (s *session) holdersOf(ctx context.Context, q, name string) ([]string, error) {
+	rows, err := s.conn.QueryContext(ctx, q, name)
 	if err != nil {
 		return nil, err
 	}

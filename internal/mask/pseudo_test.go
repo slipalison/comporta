@@ -24,7 +24,8 @@ func TestTokenIsStableAndKeyed(t *testing.T) {
 	if a.Token(nil) != nil {
 		t.Fatal("nil must stay nil")
 	}
-	if a.Token(int64(7)) != a.Token(int64(7)) || a.Token([]byte("x")) != a.Token("x") {
+	seven, again := a.Token(int64(7)), a.Token(int64(7))
+	if seven != again || a.Token([]byte("x")) != a.Token("x") {
 		t.Fatal("canonical forms are not stable")
 	}
 }
