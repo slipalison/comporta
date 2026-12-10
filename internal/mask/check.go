@@ -1,0 +1,217 @@
+package mask
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/slipalison/comporta/internal/guard"
+	"github.com/slipalison/comporta/internal/model"
+)
+
+// RefusalPrefix starts every message of a statement refused to protect
+// masked columns.
+const RefusalPrefix = "MASKED: "
+
+// Refusal is a statement the masking policy does not let through. Reason is
+// written for the AI: what is wrong and how to rewrite the statement.
+type Refusal struct {
+	Reason string
+}
+
+func (r *Refusal) Error() string { return r.Reason }
+
+func refuse(format string, args ...any) *Refusal {
+	return &Refusal{Reason: fmt.Sprintf(format, args...)}
+}
+
+func list(names []string) string { return strings.Join(names, ", ") }
+
+// Functions that run SQL given as text or read data from outside the
+// database: the gateway cannot check what they read. A trailing * matches a
+// prefix.
+var deniedCalls = map[model.DBType][]string{
+	model.Postgres: {"query_to_xml*", "table_to_xml*", "cursor_to_xml*", "schema_to_xml*", "database_to_xml*",
+		"dblink*", "ts_stat", "ts_rewrite", "crosstab*", "connectby", "pg_mcv_list_items"},
+	model.Oracle: {"xmlquery", "xmltable", "sys_xmlgen"},
+	model.ClickHouse: {"remote", "remotesecure", "cluster", "clusterallreplicas", "url", "urlcluster", "file",
+		"filecluster", "s3*", "hdfs*", "mysql", "postgresql", "jdbc", "odbc", "executable", "input", "merge",
+		"azureblobstorage*", "gcs*", "iceberg*", "deltalake*", "hudi*", "mongodb", "redis", "sqlite",
+		"mergetreeindex", "mergetreeprojection"},
+}
+
+// Packages that run SQL given as text, and catalogs that hold sample values
+// of columns (statistics, histograms, full-text index words). A leading *
+// matches a suffix.
+var deniedNames = map[model.DBType][]string{
+	model.Postgres:  {"pg_stats", "pg_statistic", "pg_stats_ext", "pg_stats_ext_exprs", "pg_statistic_ext_data"},
+	model.SQLServer: {"dm_db_stats_histogram", "column_store_segments"},
+	model.MySQL:     {"column_statistics", "column_stats", "innodb_ft_index_cache", "innodb_ft_index_table"},
+	model.SQLite:    {"sqlite_stat3", "sqlite_stat4"},
+	model.Oracle: {"dbms_xmlgen", "dbms_sql", "dbms_xmlquery", "*_tab_col_statistics", "*_part_col_statistics",
+		"*_subpart_col_statistics", "*_histograms", "*_tab_columns", "*_tab_cols"},
+}
+
+// ClickHouse functions that read a table named in a string: refused when
+// that table (a dictionary or Join table) has masked columns.
+var namedTableCalls = []string{"dictget*", "joinget*"}
+
+func matchPattern(pattern, name string) bool {
+	switch {
+	case strings.HasSuffix(pattern, "*"):
+		return strings.HasPrefix(name, strings.TrimSuffix(pattern, "*"))
+	case strings.HasPrefix(pattern, "*"):
+		return strings.HasSuffix(name, strings.TrimPrefix(pattern, "*"))
+	}
+	return name == pattern
+}
+
+func matchAny(patterns []string, name string) bool {
+	return slices.ContainsFunc(patterns, func(p string) bool { return matchPattern(p, name) })
+}
+
+// Statement is one statement seen through the catalog.
+type Statement struct {
+	Scan *guard.Scan
+	// Mentions are the masked column names (derived ones included) the
+	// statement names anywhere.
+	Mentions []string
+	// Cites are the marked objects it names.
+	Cites []string
+	// CitesTainted: it names an object the gateway cannot see through.
+	CitesTainted bool
+	// RowRisk: it builds whole rows or renames columns by position over a
+	// marked object (a * in a function or subquery, FOR JSON/XML, an alias
+	// column list), so masked values can come out without being named.
+	RowRisk bool
+}
+
+// Analyze relates a statement to the catalog.
+func (c *Catalog) Analyze(sc *guard.Scan) *Statement {
+	st := &Statement{Scan: sc, Mentions: sc.Match(c.Policy.Fields()), Cites: sc.Match(c.Marked)}
+	st.CitesTainted = len(sc.Match(c.Tainted)) > 0
+	if len(st.Cites) > 0 {
+		st.RowRisk = nestedSelectionStar(sc) || sc.HasSequence("FOR", "JSON") || sc.HasSequence("FOR", "XML") ||
+			sc.AliasColumnList(c.Marked)
+	}
+	return st
+}
+
+// Touches reports whether the statement can reach masked data at all; when
+// it cannot, it runs exactly as on a connection without masks.
+func (st *Statement) Touches() bool { return len(st.Mentions) > 0 || len(st.Cites) > 0 }
+
+func nestedSelectionStar(sc *guard.Scan) bool {
+	return slices.ContainsFunc(sc.Stars(), func(s guard.Star) bool { return s.Nested && s.Selection && !s.Count })
+}
+
+func selectionStar(sc *guard.Scan) bool {
+	return slices.ContainsFunc(sc.Stars(), func(s guard.Star) bool { return s.Selection && !s.Count })
+}
+
+// strictRowExpansion describes, or returns "", a construct that expands or
+// renames whole rows, which name-based masking cannot follow: a * inside
+// parentheses (JSON_OBJECT(*), tuple(*), a subquery), ClickHouse COLUMNS(...)
+// and * APPLY/EXCEPT/REPLACE, or a set operation with * (columns are named
+// after the first arm).
+func strictRowExpansion(sc *guard.Scan) string {
+	for _, s := range sc.Stars() {
+		switch {
+		case s.Count || !s.Selection:
+		case s.Modifier != "":
+			return "* " + s.Modifier
+		case s.Nested:
+			return "a * inside parentheses (a function such as JSON_OBJECT(*) or tuple(*), or a subquery)"
+		}
+	}
+	if slices.Contains(sc.Calls(), "columns") {
+		return "COLUMNS(...)"
+	}
+	if ops := sc.Compound(); len(ops) > 0 && selectionStar(sc) {
+		return list(ops) + " with *"
+	}
+	return ""
+}
+
+// Check applies the rules that need no database round trip. It returns a
+// *Refusal, or nil when the statement may run.
+func (c *Catalog) Check(an guard.Analysis, st *Statement) error {
+	if r := c.checkDenied(st); r != nil {
+		return r
+	}
+	if !an.ReadOnly() {
+		if r := c.checkWrite(an, st); r != nil {
+			return r
+		}
+	}
+	if c.Strict() {
+		return c.checkStrict(st)
+	}
+	return nil
+}
+
+func (c *Catalog) checkDenied(st *Statement) error {
+	for _, fn := range st.Scan.Calls() {
+		if matchAny(deniedCalls[c.DB], fn) {
+			return refuse("%s() is not available on a connection with masked columns: it runs SQL given as text or reads data from outside the database, which the gateway cannot check. Query the tables directly.", fn)
+		}
+		if c.DB == model.ClickHouse && matchAny(namedTableCalls, fn) && len(st.Cites) > 0 {
+			return refuse("%s() reads %s, which has masked columns, by name. JOIN the table instead, without naming the masked columns.", fn, list(st.Cites))
+		}
+	}
+	for _, w := range st.Scan.Words() {
+		if lw := strings.ToLower(w); matchAny(deniedNames[c.DB], lw) {
+			return refuse("%s is not available on a connection with masked columns: it runs SQL given as text or holds sample values of columns (statistics, histograms, index contents).", lw)
+		}
+	}
+	if c.DB == model.Oracle {
+		for _, lit := range st.Scan.Literals() {
+			if strings.Contains(strings.ToLower(lit), "ora:view") {
+				return refuse("ora:view is not available on a connection with masked columns: it reads tables named in text, which the gateway cannot check.")
+			}
+		}
+	}
+	return nil
+}
+
+// checkWrite keeps writes and DDL from copying masked values somewhere they
+// are no longer masked.
+func (c *Catalog) checkWrite(an guard.Analysis, st *Statement) error {
+	if len(st.Mentions) > 0 {
+		return refuse("writes and DDL cannot name masked columns (%s, also in strings and comments): the value would be copied where it is no longer masked. Remove them from the command.", list(st.Mentions))
+	}
+	if len(st.Cites) == 0 {
+		return nil
+	}
+	if slices.Contains(an.Ops, model.OpDDL) {
+		return refuse("DDL that names %s is not allowed: it has masked columns (or reads them), and DDL could copy or expose them.", list(st.Cites))
+	}
+	if selectionStar(st.Scan) {
+		return refuse("a write that reads %s with * could copy masked columns into another table. List the columns explicitly, without the masked ones.", list(st.Cites))
+	}
+	if st.RowRisk {
+		return refuse("this write builds whole rows or renames columns by position (FOR JSON/XML, an alias column list) over %s, which has masked columns, and could copy them where they are no longer masked. List the columns explicitly, without the masked ones.", list(st.Cites))
+	}
+	return nil
+}
+
+// checkStrict is the whole policy of engines that cannot trace columns.
+func (c *Catalog) checkStrict(st *Statement) error {
+	label := c.DB.Info().Label
+	if len(st.Mentions) > 0 {
+		return refuse("%s is masked, and %s does not report where result columns come from, so a command that names a masked column is refused (anywhere: select list, WHERE, ORDER BY, aliases, strings, comments). Remove %s from the command; SELECT * still works and returns masked columns as masked:… codes.",
+			list(st.Mentions), label, list(st.Mentions))
+	}
+	if tainted := st.Scan.Match(c.Tainted); len(tainted) > 0 {
+		return refuse("%s derives from masked columns in a way the gateway cannot follow (or its definition cannot be read), and %s does not report where result columns come from. Query the base tables instead, without naming the masked columns.",
+			list(tainted), label)
+	}
+	if len(st.Cites) == 0 {
+		return nil
+	}
+	if what := strictRowExpansion(st.Scan); what != "" {
+		return refuse("%s over %s, which has masked columns, can return them under other names, and %s does not report where result columns come from. List the columns you need (without the masked ones), or use a plain SELECT * at the top level.",
+			what, list(st.Cites), label)
+	}
+	return nil
+}

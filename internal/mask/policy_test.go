@@ -1,0 +1,328 @@
+package mask
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/slipalison/comporta/internal/guard"
+	"github.com/slipalison/comporta/internal/model"
+)
+
+func TestPolicyMatch(t *testing.T) {
+	if Compile(nil) != nil || Compile([]model.Mask{{Object: " ", Field: "x"}}) != nil {
+		t.Fatal("no usable masks must compile to nil")
+	}
+	p := Compile([]model.Mask{{Object: "public.Users", Field: "CPF"}, {Object: "orders", Field: "card"}, {Object: `"dbo"."T"`, Field: "[x]"}})
+	cases := []struct {
+		schema, table, field string
+		want                 bool
+	}{
+		{"public", "users", "cpf", true},
+		{"PUBLIC", "USERS", "Cpf", true},
+		{"", "users", "cpf", true}, // unknown schema: fail closed
+		{"other", "users", "cpf", false},
+		{"any", "orders", "card", true},
+		{"dbo", "t", "x", true},
+		{"public", "users", "name", false},
+	}
+	for _, tc := range cases {
+		if got := p.Match(tc.schema, tc.table, tc.field); got != tc.want {
+			t.Errorf("%s.%s.%s: %v, want %v", tc.schema, tc.table, tc.field, got, tc.want)
+		}
+	}
+	if !p.Fields()["cpf"] || !p.Tables()["users"] || p.Tables()["public"] {
+		t.Fatalf("fields %v tables %v", p.Fields(), p.Tables())
+	}
+	if p.With(nil) != p || !p.With([]Rule{{Table: "v", Field: "doc"}}).Match("", "V", "DOC") {
+		t.Fatal("With")
+	}
+	if a, b := p.Fingerprint(), Compile([]model.Mask{{Object: "orders", Field: "card"}, {Object: "dbo.t", Field: "x"}, {Object: "public.users", Field: "cpf"}}).Fingerprint(); a != b {
+		t.Fatalf("fingerprint depends on order: %q %q", a, b)
+	}
+	var nilPol *Policy
+	if nilPol.Match("", "a", "b") || nilPol.Fields() != nil || nilPol.Rules() != nil {
+		t.Fatal("nil policy")
+	}
+}
+
+func usersPolicy() *Policy {
+	return Compile([]model.Mask{{Object: "users", Field: "cpf"}})
+}
+
+func view(name, def string) Object {
+	return Object{Name: name, Kind: KindView, Definition: def, Known: true}
+}
+
+func TestBuildCatalogOrigin(t *testing.T) {
+	objs := []Object{
+		view("v_users", "SELECT id, name, cpf AS doc FROM users"),
+		view("v_v", "SELECT doc FROM v_users"),
+		view("v_union", "SELECT name FROM users UNION ALL SELECT cpf FROM users"),
+		view("v_other", "SELECT total FROM orders"),
+		{Name: "v_secret", Kind: KindView},
+		{Name: "f_doc", Kind: KindRoutine, Definition: "BEGIN RETURN (SELECT cpf FROM users LIMIT 1); END", Known: true},
+		{Name: "syn", Kind: KindSynonym, Definition: "[dbo].[v_v]", Known: true},
+	}
+	c := BuildCatalog(model.SQLite, usersPolicy(), objs)
+	for _, n := range []string{"users", "v_users", "v_v", "v_union", "v_secret", "f_doc", "syn"} {
+		if !c.Marked[n] {
+			t.Errorf("%s should be marked", n)
+		}
+	}
+	if c.Marked["v_other"] || c.Marked["orders"] {
+		t.Errorf("marked too much: %v", c.Marked)
+	}
+	for n, want := range map[string]bool{"v_union": true, "v_secret": true, "f_doc": true, "v_users": false, "v_v": false} {
+		if c.Tainted[n] != want {
+			t.Errorf("tainted[%s]=%v, want %v", n, c.Tainted[n], want)
+		}
+	}
+	if len(c.Views) != 2 {
+		t.Errorf("views to derive: %v", c.Views)
+	}
+	// SQL Server reports set operations right except INTERSECT/EXCEPT.
+	ms := BuildCatalog(model.SQLServer, usersPolicy(), []Object{view("u", "SELECT name FROM users UNION ALL SELECT cpf FROM users"), view("i", "SELECT name FROM users INTERSECT SELECT cpf FROM users")})
+	if ms.Tainted["u"] || !ms.Tainted["i"] {
+		t.Errorf("sqlserver tainted: %v", ms.Tainted)
+	}
+}
+
+func TestBuildCatalogStrict(t *testing.T) {
+	objs := []Object{
+		view("v_doc", "select `users`.`cpf` AS `doc` from `users`"),
+		view("v_names", "select `users`.`name` AS `name` from `users`"),
+		view("v_star_union", "select 1 AS a, 2 AS b union all select * from users"),
+		view("v_over", "select name from v_doc"),
+		{Name: "v_hidden", Kind: KindView},
+	}
+	c := BuildCatalog(model.MySQL, usersPolicy(), objs)
+	for n, want := range map[string]bool{"v_doc": true, "v_names": false, "v_star_union": true, "v_over": true, "v_hidden": true} {
+		if c.Tainted[n] != want {
+			t.Errorf("tainted[%s]=%v, want %v", n, c.Tainted[n], want)
+		}
+	}
+	if !c.Marked["v_names"] {
+		t.Error("v_names reads users")
+	}
+	ch := BuildCatalog(model.ClickHouse, usersPolicy(), []Object{
+		{Name: "mv", Kind: KindView, Known: true, Definition: "CREATE MATERIALIZED VIEW db.mv TO db.copy (`d` String) AS SELECT cpf AS d FROM db.users"},
+		{Name: "dist", Kind: KindTable, Known: true, Definition: "CREATE TABLE db.dist (`cpf` String) ENGINE = Distributed('c', 'db', 'users')"},
+	})
+	if !ch.Tainted["copy"] || !ch.Marked["dist"] {
+		t.Errorf("clickhouse: tainted %v marked %v", ch.Tainted, ch.Marked)
+	}
+	if !ch.ColumnMasked("db", "anything", "cpf") || ch.ColumnMasked("db", "users", "name") {
+		t.Error("strict describe masks by name")
+	}
+}
+
+func scanOf(t *testing.T, db model.DBType, q string) (guard.Analysis, *guard.Scan) {
+	t.Helper()
+	an, err := guard.AnalyzeSQL(db, q)
+	if err != nil {
+		t.Fatalf("%s %q: %v", db, q, err)
+	}
+	sc, err := guard.ScanSQL(db, q)
+	if err != nil {
+		t.Fatalf("%s %q: %v", db, q, err)
+	}
+	return an, sc
+}
+
+// check returns the refusal reason, or "".
+func check(t *testing.T, c *Catalog, q string) string {
+	t.Helper()
+	an, sc := scanOf(t, c.DB, q)
+	err := c.Check(an, c.Analyze(sc))
+	if err == nil {
+		return ""
+	}
+	r, ok := err.(*Refusal)
+	if !ok {
+		t.Fatalf("%q: not a refusal: %v", q, err)
+	}
+	return r.Reason
+}
+
+func strictCatalog(db model.DBType) *Catalog {
+	return BuildCatalog(db, usersPolicy(), []Object{
+		view("v_doc", "SELECT cpf AS doc FROM users"),
+		view("v_names", "SELECT id, name FROM users"),
+	})
+}
+
+func TestCheckStrict(t *testing.T) {
+	cases := []struct {
+		db   model.DBType
+		sql  string
+		want string // substring of the refusal, "" = allowed
+	}{
+		{model.MySQL, "SELECT * FROM users", ""},
+		{model.MySQL, "SELECT id, name FROM users WHERE id = ?", ""},
+		{model.MySQL, "SELECT count(*) FROM users", ""},
+		{model.MySQL, "SELECT * FROM v_names", ""},
+		{model.MySQL, "TABLE users", ""},
+		{model.MySQL, "SELECT cpf FROM users", "cpf is masked"},
+		{model.MySQL, "SELECT name FROM users WHERE cpf LIKE '1%'", "cpf is masked"},
+		{model.MySQL, "SELECT name FROM users ORDER BY `cpf`", "cpf is masked"},
+		{model.MySQL, "SELECT name AS cpf FROM users", "cpf is masked"},
+		{model.MySQL, "SELECT name FROM (SELECT cpf AS name FROM users) t", "cpf is masked"},
+		{model.MySQL, "WITH c AS (SELECT cpf AS name FROM users) SELECT name FROM c", "cpf is masked"},
+		{model.MySQL, "SELECT JSON_EXTRACT(JSON_OBJECT('k', name), '$.cpf') FROM users", "cpf is masked"},
+		{model.MySQL, "SELECT name FROM users -- cpf", "cpf is masked"},
+		{model.MySQL, "SELECT id--1, upper(cpf) FROM users", "cpf is masked"},
+		{model.MySQL, "SELECT doc FROM v_doc", "v_doc derives from masked"},
+		{model.MySQL, "SELECT d FROM (SELECT * FROM users) t(a, b, d)", "a * inside parentheses"},
+		{model.MySQL, "WITH c(a, b, d) AS (SELECT * FROM users) SELECT d FROM c", "a * inside parentheses"},
+		{model.MySQL, "SELECT 1, 2, 3 UNION ALL SELECT * FROM users", "UNION with *"},
+		{model.MySQL, "SELECT 1, 2, 3 UNION TABLE users", "UNION with *"},
+		{model.MySQL, "SELECT * FROM (TABLE users) t", "a * inside parentheses"},
+		{model.MySQL, "SELECT * FROM v_names UNION SELECT 1, 2", "UNION with *"},
+		{model.MySQL, "SELECT a * b FROM orders", ""},
+		{model.MySQL, "SELECT * FROM column_statistics", "column_statistics is not available"},
+		{model.Oracle, "SELECT JSON_OBJECT(*) FROM users", "a * inside parentheses"},
+		{model.Oracle, "SELECT JSON_OBJECT(u.*) FROM users u", "a * inside parentheses"},
+		{model.Oracle, "SELECT CURSOR(SELECT * FROM users) FROM dual", "a * inside parentheses"},
+		{model.Oracle, `SELECT "CPF" FROM users`, "cpf is masked"},
+		{model.Oracle, "SELECT * FROM users", ""},
+		{model.Oracle, "SELECT name FROM users MINUS SELECT name FROM v_names", ""},
+		{model.Oracle, "SELECT * FROM users MINUS SELECT * FROM users", "MINUS with *"},
+		{model.Oracle, "SELECT DBMS_XMLGEN.GETXML('select 1 from dual') FROM dual", "dbms_xmlgen is not available"},
+		{model.Oracle, "SELECT * FROM XMLTABLE('/a' PASSING x)", "xmltable() is not available"},
+		{model.Oracle, "SELECT low_value FROM all_tab_columns", "all_tab_columns is not available"},
+		{model.Oracle, "SELECT * FROM user_tab_histograms", "user_tab_histograms is not available"},
+		{model.Oracle, "SELECT XMLQUERY('ora:view(\"USERS\")' RETURNING CONTENT) FROM dual", "xmlquery() is not available"},
+		{model.ClickHouse, "SELECT tuple(*) FROM users", "a * inside parentheses"},
+		{model.ClickHouse, "SELECT toJSONString(tuple(*)) FROM users", "a * inside parentheses"},
+		{model.ClickHouse, "SELECT formatRow('JSONEachRow', *) FROM users", "a * inside parentheses"},
+		{model.ClickHouse, "SELECT COLUMNS('c.f') FROM users", "COLUMNS(...)"},
+		{model.ClickHouse, "SELECT * APPLY toString FROM users", "* APPLY"},
+		{model.ClickHouse, "SELECT * EXCEPT (name) FROM users", "* EXCEPT"},
+		{model.ClickHouse, "SELECT * REPLACE (lower(name) AS name) FROM users", "* REPLACE"},
+		{model.ClickHouse, "SELECT [*] FROM users", "a * inside parentheses"},
+		{model.ClickHouse, "SELECT * FROM remote('h', db, users)", "remote() is not available"},
+		{model.ClickHouse, "SELECT * FROM s3Cluster('c', 'u')", "s3cluster() is not available"},
+		{model.ClickHouse, "SELECT * FROM merge(db, '^us')", "merge() is not available"},
+		{model.ClickHouse, "SELECT * FROM mergeTreeIndex(db, users)", "mergetreeindex() is not available"},
+		{model.ClickHouse, "SELECT dictGet('users', concat('c', 'pf'), 1)", "dictget() reads users"},
+		{model.ClickHouse, "SELECT dictGet('countries', 'name', 1)", ""},
+		{model.ClickHouse, "SELECT tuple(*) FROM orders", ""},
+		{model.ClickHouse, "SELECT count() FROM users", ""},
+	}
+	for _, tc := range cases {
+		got := check(t, strictCatalog(tc.db), tc.sql)
+		if tc.want == "" && got != "" || tc.want != "" && !strings.Contains(got, tc.want) {
+			t.Errorf("%s %q: got %q, want %q", tc.db, tc.sql, got, tc.want)
+		}
+	}
+}
+
+func TestCheckOriginAndWrites(t *testing.T) {
+	cases := []struct {
+		db   model.DBType
+		sql  string
+		want string
+	}{
+		// Reads on origin engines are decided per column, not refused.
+		{model.Postgres, "SELECT cpf FROM users", ""},
+		{model.Postgres, "SELECT row_to_json(u) FROM users u", ""},
+		{model.Postgres, "SELECT * FROM pg_stats WHERE tablename = 'users'", "pg_stats is not available"},
+		{model.Postgres, "SELECT query_to_xml('select cpf from users', true, true, '')", "query_to_xml() is not available"},
+		{model.Postgres, "SELECT * FROM ts_stat('SELECT to_tsvector(name) FROM users')", "ts_stat() is not available"},
+		{model.Postgres, "SELECT * FROM dblink('x', 'select 1') AS t(a int)", "dblink() is not available"},
+		{model.Postgres, `SELECT * FROM "crosstab"('select 1')`, "crosstab() is not available"},
+		{model.SQLServer, "SELECT * FROM sys.dm_db_stats_histogram(1, 1)", "dm_db_stats_histogram is not available"},
+		{model.SQLite, "SELECT * FROM sqlite_stat4", "sqlite_stat4 is not available"},
+		// Writes.
+		{model.Postgres, "UPDATE users SET name = 'x' WHERE id = 1", ""},
+		{model.Postgres, "UPDATE users SET name = 'x' WHERE cpf = '1'", "cannot name masked columns (cpf"},
+		{model.Postgres, `UPDATE users SET name = U&"\0063pf"`, "cannot name masked columns (cpf"},
+		{model.Postgres, "INSERT INTO users (id, name, cpf) VALUES (1, 'a', 'b')", "cannot name masked columns"},
+		{model.Postgres, "INSERT INTO log SELECT * FROM users", "with *"},
+		{model.Postgres, "UPDATE orders SET note = (SELECT u.* FROM users u LIMIT 1)::text", "with *"},
+		{model.Postgres, "DELETE FROM users WHERE id = 1 RETURNING *", "with *"},
+		{model.Postgres, "UPDATE orders o SET note = s.c FROM users s(a, b, c) WHERE s.a = o.user_id", "alias column list"},
+		{model.Postgres, "CREATE TABLE copy AS SELECT name FROM users", "DDL that names users"},
+		{model.Postgres, "CREATE VIEW x AS SELECT name FROM v_names", "DDL that names v_names"},
+		{model.Postgres, "ALTER TABLE users RENAME COLUMN name TO n", "DDL that names users"},
+		{model.Postgres, "CREATE TABLE t2 (a int)", ""},
+		{model.Postgres, "DELETE FROM orders WHERE id = 1", ""},
+		{model.SQLServer, "UPDATE orders SET note = (SELECT TOP 1 name FROM users FOR JSON PATH)", "FOR JSON/XML"},
+		{model.SQLServer, "DELETE FROM users OUTPUT deleted.* WHERE id = 1", "with *"},
+		{model.MySQL, "INSERT INTO t TABLE users", "with *"},
+		{model.MySQL, "INSERT INTO t (a) SELECT name FROM users", ""},
+		{model.ClickHouse, "INSERT INTO t SELECT COLUMNS('c.f') FROM users", "COLUMNS(...)"},
+	}
+	for _, tc := range cases {
+		got := check(t, strictCatalog(tc.db), tc.sql)
+		if tc.want == "" && got != "" || tc.want != "" && !strings.Contains(got, tc.want) {
+			t.Errorf("%s %q: got %q, want %q", tc.db, tc.sql, got, tc.want)
+		}
+	}
+}
+
+func origins(names ...string) []Origin {
+	out := make([]Origin, len(names))
+	for i, n := range names {
+		out[i] = Origin{Name: n}
+	}
+	return out
+}
+
+func TestDecide(t *testing.T) {
+	c := BuildCatalog(model.Postgres, usersPolicy(), []Object{view("v_users", "SELECT cpf AS doc FROM users"), {Name: "v_secret", Kind: KindView}})
+	c = c.WithDerived([]Rule{{Table: "v_users", Field: "doc"}})
+	decide := func(q string, os []Origin) Decision {
+		_, sc := scanOf(t, c.DB, q)
+		return c.Decide(c.Analyze(sc), os)
+	}
+	d := decide("SELECT id, cpf AS x, u FROM users u", []Origin{
+		{Name: "id", Table: "users", Column: "id", Known: true},
+		{Name: "x", Table: "users", Column: "cpf", Known: true},
+		{Name: "u", Table: "users", Known: true, WholeRow: true},
+	})
+	if d.Masked[0] || !d.Masked[1] || !d.Masked[2] || len(d.Explain) != 0 {
+		t.Fatalf("origins: %+v", d)
+	}
+	d = decide("SELECT doc FROM v_users", []Origin{{Name: "doc", Table: "v_users", Column: "doc", Known: true}})
+	if !d.Masked[0] {
+		t.Fatal("a view origin carrying a masked column")
+	}
+	d = decide("SELECT x FROM v_secret", []Origin{{Name: "x", Table: "v_secret", Column: "x", Known: true}})
+	if !d.Masked[0] {
+		t.Fatal("an unreadable view")
+	}
+	d = decide("SELECT upper(name), count(*) FROM users", origins("upper", "count"))
+	if d.Masked[0] || d.Masked[1] || len(d.Explain) != 2 {
+		t.Fatalf("no origin, no mention: the plan decides: %+v", d)
+	}
+	d = decide("SELECT upper(name), count(*) FROM users WHERE cpf = $1", origins("upper", "count"))
+	if !d.Masked[0] || !d.Masked[1] {
+		t.Fatalf("a mention masks every column without origin: %+v", d)
+	}
+	d = decide("SELECT 1 AS cpf, upper(doc) FROM v_users", origins("cpf", "upper"))
+	if !d.Masked[0] || !d.Masked[1] {
+		t.Fatalf("name and derived mention: %+v", d)
+	}
+	d = decide("SELECT json_agg(t) FROM (SELECT * FROM users) t", origins("json_agg"))
+	if !d.Masked[0] {
+		t.Fatalf("a nested star over a marked table: %+v", d)
+	}
+	d = decide("SELECT upper(name) FROM orders", origins("upper"))
+	if d.Masked[0] || len(d.Explain) != 0 {
+		t.Fatalf("nothing marked: %+v", d)
+	}
+	// SQLite: a compound statement's origins are not trusted.
+	lite := BuildCatalog(model.SQLite, usersPolicy(), nil)
+	_, sc := scanOf(t, model.SQLite, "SELECT name FROM users UNION SELECT name FROM users WHERE cpf > ''")
+	ld := lite.Decide(lite.Analyze(sc), []Origin{{Name: "name", Table: "users", Column: "name", Known: true}})
+	if !ld.Masked[0] {
+		t.Fatalf("sqlite compound: %+v", ld)
+	}
+	if got := MaskedNames([]string{"a", "b"}, []bool{false, true}); len(got) != 1 || got[0] != "b" {
+		t.Fatal(got)
+	}
+	if got := strictCatalog(model.MySQL).ByName([]string{"CPF", "name"}); !got[0] || got[1] {
+		t.Fatal(got)
+	}
+}
