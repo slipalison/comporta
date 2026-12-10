@@ -113,11 +113,11 @@ func unescapeUnicode(s string, esc byte) string {
 			continue
 		}
 		r, err := strconv.ParseUint(s[start:start+width], 16, 32)
-		if err != nil {
+		if err != nil || r > unicode.MaxRune {
 			b.WriteByte(s[i])
 			continue
 		}
-		b.WriteRune(rune(r))
+		b.WriteRune(rune(r)) // #nosec G115 -- bounded by unicode.MaxRune above
 		i = start + width - 1
 	}
 	return b.String()
@@ -299,10 +299,16 @@ func (s *Scan) isCountStar(i int) bool {
 // Keywords after which a * is a select-list star.
 var starBefore = map[string]bool{"SELECT": true, "DISTINCT": true, "ALL": true, "RETURNING": true, "OUTPUT": true}
 
-// Keywords that can follow a select-list star but never a multiplication.
+// Star modifiers (ClickHouse * APPLY/EXCEPT/REPLACE, DuckDB-style EXCLUDE,
+// RENAME, LIKE): they change which columns a star returns or what they hold.
+var starModifiers = map[string]bool{
+	"APPLY": true, "EXCEPT": true, "REPLACE": true, "EXCLUDE": true, "RENAME": true, "LIKE": true, "ILIKE": true,
+}
+
+// Keywords that can follow a select-list star but never a multiplication
+// (besides the star modifiers).
 var starAfter = map[string]bool{
-	"FROM": true, "INTO": true, "EXCEPT": true, "REPLACE": true, "APPLY": true, "EXCLUDE": true,
-	"RENAME": true, "ILIKE": true, "LIKE": true, "FOR": true, "WHERE": true, "UNION": true,
+	"FROM": true, "INTO": true, "FOR": true, "WHERE": true, "UNION": true,
 	"INTERSECT": true, "MINUS": true, "ORDER": true, "GROUP": true, "LIMIT": true, "FETCH": true,
 	"OFFSET": true, "WINDOW": true, "HAVING": true, "SETTINGS": true, "FORMAT": true,
 }
@@ -322,14 +328,14 @@ func (s *Scan) isSelectionStar(i int) bool {
 	case tkComma, tkRParen, tkRBracket, tkSemicolon, -1:
 		return true
 	case tkWord:
-		return starAfter[s.toks[i+1].text]
+		w := s.toks[i+1].text
+		return starAfter[w] || starModifiers[w]
 	}
 	return false
 }
 
 func starModifier(next string) string {
-	switch next {
-	case "APPLY", "EXCEPT", "REPLACE", "EXCLUDE", "RENAME", "LIKE", "ILIKE":
+	if starModifiers[next] {
 		return next
 	}
 	return ""

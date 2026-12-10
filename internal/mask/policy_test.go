@@ -1,6 +1,7 @@
 package mask
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -146,8 +147,8 @@ func check(t *testing.T, c *Catalog, q string) string {
 	if err == nil {
 		return ""
 	}
-	r, ok := err.(*Refusal)
-	if !ok {
+	var r *Refusal
+	if !errors.As(err, &r) {
 		t.Fatalf("%q: not a refusal: %v", q, err)
 	}
 	return r.Reason
@@ -263,8 +264,8 @@ func TestCheckOriginAndWrites(t *testing.T) {
 		{model.MySQL, "EXECUTE s", "EXECUTE is not available"},
 		{model.Oracle, "CALL p()", "CALL is not available"},
 		// Regression: a file round trip (write unmasked, read back).
-		{model.MySQL, "SELECT * FROM users INTO OUTFILE '/tmp/u'", "outfile is not available"},
-		{model.MySQL, "SELECT name FROM users INTO DUMPFILE '/tmp/u'", "dumpfile is not available"},
+		{model.MySQL, "SELECT * FROM users INTO OUTFILE '/tmp/u'", "INTO OUTFILE is not available"},
+		{model.MySQL, "SELECT name FROM users INTO DUMPFILE '/tmp/u'", "INTO DUMPFILE is not available"},
 		{model.MySQL, "SELECT LOAD_FILE('/tmp/u')", "load_file() is not available"},
 		{model.MySQL, "LOAD DATA INFILE '/tmp/u' INTO TABLE orders", "LOAD is not available"},
 		{model.SQLServer, "BULK INSERT orders FROM '/tmp/u'", "BULK is not available"},

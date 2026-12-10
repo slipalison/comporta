@@ -35,6 +35,24 @@ type describeArgs struct {
 	SampleSize int    `json:"sample_size"`
 }
 
+func (s *Server) describeSQL(ctx context.Context, c *call, conn model.Connection, a describeArgs) (*mcp.CallToolResult, error) {
+	pool, err := s.reg.SQL(conn)
+	if err != nil {
+		return c.failErr(ctx, conn, err)
+	}
+	res, err := db.DescribeSQL(ctx, pool, conn.Type, a.Schema, a.Object)
+	if err != nil {
+		return c.failErr(ctx, conn, err)
+	}
+	if a.Object != "" && res.RowCount == 0 {
+		return c.fail(model.StatusError, fmt.Sprintf("table %q not found; call describe_schema without object to list tables", a.Object))
+	}
+	if a.Object != "" {
+		addMaskedColumn(ctx, pool, conn, a.Object, res)
+	}
+	return c.ok(map[string]any{"connection": conn.Name, "db_type": conn.Type, "result": res}, int64(res.RowCount))
+}
+
 func (s *Server) handleDescribe(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	c := s.begin(req)
 	var a describeArgs
@@ -56,21 +74,7 @@ func (s *Server) handleDescribe(ctx context.Context, req *mcp.CallToolRequest) (
 		return s.describeRedis(ctx, c, conn, a)
 	}
 	if conn.Type != model.MongoDB {
-		pool, err := s.reg.SQL(conn)
-		if err != nil {
-			return c.failErr(ctx, conn, err)
-		}
-		res, err := db.DescribeSQL(ctx, pool, conn.Type, a.Schema, a.Object)
-		if err != nil {
-			return c.failErr(ctx, conn, err)
-		}
-		if a.Object != "" && res.RowCount == 0 {
-			return c.fail(model.StatusError, fmt.Sprintf("table %q not found; call describe_schema without object to list tables", a.Object))
-		}
-		if a.Object != "" {
-			addMaskedColumn(ctx, pool, conn, a.Object, res)
-		}
-		return c.ok(map[string]any{"connection": conn.Name, "db_type": conn.Type, "result": res}, int64(res.RowCount))
+		return s.describeSQL(ctx, c, conn, a)
 	}
 
 	client, err := s.reg.Mongo(conn)

@@ -285,34 +285,30 @@ func pgInherited(ctx context.Context, conn *sql.Conn, pol *mask.Policy) ([]mask.
 
 // inheritanceTree returns the tables connected to the rule's table.
 func inheritanceTree(edges []pgEdge, r mask.Rule) []relRef {
-	matches := func(x relRef) bool {
-		return strings.EqualFold(x.name, r.Table) && (r.Schema == "" || strings.EqualFold(x.schema, r.Schema))
+	// Both directions: a parent's rows include its children's, and a child
+	// holds the parent's columns.
+	next := map[relRef][]relRef{}
+	for _, e := range edges {
+		next[e.parent] = append(next[e.parent], e.child)
+		next[e.child] = append(next[e.child], e.parent)
 	}
 	seen := map[relRef]bool{}
 	var queue []relRef
-	for _, e := range edges {
-		for _, x := range []relRef{e.parent, e.child} {
-			if matches(x) && !seen[x] {
-				seen[x] = true
-				queue = append(queue, x)
+	for x := range next {
+		if strings.EqualFold(x.name, r.Table) && (r.Schema == "" || strings.EqualFold(x.schema, r.Schema)) {
+			seen[x] = true
+			queue = append(queue, x)
+		}
+	}
+	for i := 0; i < len(queue); i++ {
+		for _, y := range next[queue[i]] {
+			if !seen[y] {
+				seen[y] = true
+				queue = append(queue, y)
 			}
 		}
 	}
-	var out []relRef
-	for len(queue) > 0 {
-		x := queue[0]
-		queue = queue[1:]
-		out = append(out, x)
-		for _, e := range edges {
-			for _, pair := range [][2]relRef{{e.parent, e.child}, {e.child, e.parent}} {
-				if pair[0] == x && !seen[pair[1]] {
-					seen[pair[1]] = true
-					queue = append(queue, pair[1])
-				}
-			}
-		}
-	}
-	return out
+	return queue
 }
 
 // deriveViews works out which columns of the marked views carry masked

@@ -232,17 +232,23 @@ func (c *Catalog) checkDenied(st *Statement) error {
 			return err
 		}
 	}
+	return c.checkDeniedWords(st)
+}
+
+func (c *Catalog) checkDeniedWords(st *Statement) error {
 	for _, w := range st.Scan.Words() {
-		if lw := strings.ToLower(w); matchAny(deniedNames[c.DB], lw) || matchAny(fileWords, lw) {
+		lw := strings.ToLower(w)
+		if matchAny(deniedNames[c.DB], lw) {
 			return refuse("%s is not available on a connection with masked columns: it runs SQL given as text or holds sample values of columns (statistics, histograms, index contents).", lw)
 		}
-	}
-	if c.DB == model.Oracle {
-		for _, lit := range st.Scan.Literals() {
-			if strings.Contains(strings.ToLower(lit), "ora:view") {
-				return refuse("ora:view is not available on a connection with masked columns: it reads tables named in text, which the gateway cannot check.")
-			}
+		if matchAny(fileWords, lw) {
+			return refuse("INTO %s is not available on a connection with masked columns: it writes the result to a server file, where it is not masked.", strings.ToUpper(lw))
 		}
+	}
+	if c.DB == model.Oracle && slices.ContainsFunc(st.Scan.Literals(), func(l string) bool {
+		return strings.Contains(strings.ToLower(l), "ora:view")
+	}) {
+		return refuse("ora:view is not available on a connection with masked columns: it reads tables named in text, which the gateway cannot check.")
 	}
 	return nil
 }

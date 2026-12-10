@@ -284,18 +284,11 @@ var other = &token{kind: tkOther}
 // with the token read, or nil for whitespace.
 func (l lexer) next(i int) (int, *token, error) {
 	c := l.s[i]
-	switch {
-	case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f':
+	if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
 		return i + 1, nil, nil
-	case l.lineComment(i):
-		end := l.skipLine(i)
-		return end, &token{kind: tkComment, text: l.s[i:end]}, nil
-	case l.at(i, "/*"):
-		end, err := l.skipBlock(i)
-		if err != nil {
-			return 0, nil, err
-		}
-		return end, &token{kind: tkComment, text: l.s[i:end]}, nil
+	}
+	if end, tok, ok, err := l.comment(i); ok {
+		return end, tok, err
 	}
 	if end, tok, ok, err := l.prefixedString(i); ok {
 		return end, tok, err
@@ -311,12 +304,7 @@ func (l lexer) next(i int) (int, *token, error) {
 	case (c == '$' && (l.db == model.Postgres || l.db == model.ClickHouse)):
 		return l.dollar(i)
 	case l.db == model.Oracle && l.oracleQuote(i) > 0:
-		end, err := l.skipOracleQuote(i)
-		if err != nil {
-			return 0, nil, err
-		}
-		start := i + l.oracleQuote(i) + 1
-		return end, &token{kind: tkString, text: l.s[start : end-2]}, nil
+		return l.oracleString(i)
 	case isWordStart(l.db, c):
 		j := l.span(i+1, func(b byte) bool { return isWordChar(l.db, b) })
 		return j, &token{kind: tkWord, text: strings.ToUpper(l.s[i:j])}, nil
@@ -327,6 +315,32 @@ func (l lexer) next(i int) (int, *token, error) {
 }
 
 func (l lexer) at(i int, prefix string) bool { return strings.HasPrefix(l.s[i:], prefix) }
+
+// comment reads a line or block comment starting at i; ok is false when
+// none starts there.
+func (l lexer) comment(i int) (end int, tok *token, ok bool, err error) {
+	switch {
+	case l.lineComment(i):
+		end = l.skipLine(i)
+	case l.at(i, "/*"):
+		if end, err = l.skipBlock(i); err != nil {
+			return 0, nil, true, err
+		}
+	default:
+		return 0, nil, false, nil
+	}
+	return end, &token{kind: tkComment, text: l.s[i:end]}, true, nil
+}
+
+// oracleString reads an Oracle q'[...]' literal starting at i.
+func (l lexer) oracleString(i int) (int, *token, error) {
+	end, err := l.skipOracleQuote(i)
+	if err != nil {
+		return 0, nil, err
+	}
+	start := i + l.oracleQuote(i) + 1
+	return end, &token{kind: tkString, text: l.s[start : end-2]}, nil
+}
 
 // lineComment reports whether a comment running to the end of the line
 // starts at i. MySQL only treats -- as a comment when whitespace (or the end)

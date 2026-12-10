@@ -100,19 +100,26 @@ func runOn(ctx context.Context, pool executor, dbType model.DBType, req SQLReque
 		}
 	}
 	res, err := execute(ctx, tx, req)
-	if err != nil {
+	switch {
+	case err != nil:
 		return nil, err
+	case !req.Write:
+		return res, nil
 	}
-	if req.Write {
-		committed := false
-		if !req.DryRun {
-			if err := tx.Commit(); err != nil {
-				return nil, err
-			}
-			committed = true
+	return commitWrite(tx, req, res)
+}
+
+// commitWrite commits a write, or leaves it to the deferred rollback for a
+// dry run, and says which in the result.
+func commitWrite(tx *sql.Tx, req SQLRequest, res *Result) (*Result, error) {
+	committed := false
+	if !req.DryRun {
+		if err := tx.Commit(); err != nil {
+			return nil, err
 		}
-		res.Committed = &committed
+		committed = true
 	}
+	res.Committed = &committed
 	return res, nil
 }
 

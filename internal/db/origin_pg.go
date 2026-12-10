@@ -209,16 +209,16 @@ func (s *session) readPgRelations(oids []uint32) (map[uint32]*pgRel, error) {
 	defer func() { _ = rows.Close() }()
 	out := map[uint32]*pgRel{}
 	for rows.Next() {
-		var oid int64
+		var oid uint32
 		var attnum int
 		var schema, name, col string
 		if err := rows.Scan(&oid, &schema, &name, &attnum, &col); err != nil {
 			return nil, err
 		}
-		r := out[uint32(oid)]
+		r := out[oid]
 		if r == nil {
 			r = &pgRel{schema: schema, name: name, cols: map[int]string{}}
-			out[uint32(oid)] = r
+			out[oid] = r
 		}
 		if attnum > 0 {
 			r.cols[attnum] = col
