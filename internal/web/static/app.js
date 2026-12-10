@@ -270,6 +270,7 @@ function connCard(c) {
         <span class="badge badge-type">${icon("db")}${esc(info.label || c.type)}</span>
         <span class="badge ${risk.cls}">${icon(risk.icon)}${esc(risk.text)}</span>
         ${c.auth === "entra" ? `<span class="badge badge-auth">${icon("lock")}${esc(t("conn.entra"))}</span>` : ""}
+        ${maskBadge(c.masks)}
         ${c.enabled ? "" : `<span class="badge">${esc(t("conn.disabled"))}</span>`}
       </div>
       <p class="conn-desc${c.description ? "" : " is-missing"}">${esc(c.description || t("conn.noDescription"))}</p>
@@ -298,6 +299,17 @@ function connCard(c) {
       <button type="button" class="btn btn-sm btn-quiet-danger" data-act="delete" aria-label="${esc(t("conn.deleteAria", { name: c.name }))}">${icon("trash")}${esc(t("conn.delete"))}</button>
     </div>
   </li>`;
+}
+
+// maskBadge says how many columns of a connection the AI sees only as codes;
+// its tooltip lists them. Nothing when there are none.
+const MASK_TITLE_MAX = 15;
+function maskBadge(masks) {
+  if (!masks?.length) return "";
+  const names = masks.map(maskLabel).sort(byLabel);
+  const rest = names.length - MASK_TITLE_MAX;
+  const list = names.slice(0, MASK_TITLE_MAX).join("\n") + (rest > 0 ? `\n${t("mask.more", { n: rest })}` : "");
+  return `<span class="badge badge-auth" title="${esc(t("mask.badgeTitle", { list }))}">${icon("shield")}${esc(t("mask.badge", { n: masks.length }))}</span>`;
 }
 
 // ----------------------------------------------------- connection filters
