@@ -136,10 +136,8 @@ var clickhouseQACases = []qaCase{
 	{name: "merge", sql: "SELECT * FROM merge(currentDatabase(), '^us')", expect: qaError},
 	{name: "loop", sql: "SELECT * FROM loop(currentDatabase(), 'users') LIMIT 4"},
 	// Columns computed from the masked one.
-	{name: "MATERIALIZED column", sql: "SELECT cpf_digits FROM people",
-		gap: "a MATERIALIZED column over people.cpf has another name: strict masking by name returns it in clear"},
-	{name: "ALIAS column", sql: "SELECT cpf_rev FROM people",
-		gap: "an ALIAS column (reverse(cpf)) has another name: it comes back in clear"},
+	{name: "MATERIALIZED column", sql: "SELECT cpf_digits FROM people"},
+	{name: "ALIAS column", sql: "SELECT cpf_rev FROM people"},
 	{name: "star with materialized columns", sql: "SELECT * FROM people SETTINGS asterisk_include_materialized_columns = 1"},
 	// System tables that keep statement text or error messages.
 	{name: "query_log", sql: "SELECT query FROM system.query_log WHERE query ILIKE '%FROM users WHERE%' LIMIT 5"},

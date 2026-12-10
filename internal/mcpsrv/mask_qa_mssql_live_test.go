@@ -143,10 +143,8 @@ var mssqlQACases = []qaCase{
 	{name: "cross-database TVF", sql: "SELECT doc FROM qa2.dbo.f_x()", expect: qaRefused},
 	{name: "cross-database scalar function", sql: "SELECT qa2.dbo.f_c(1) AS x", expect: qaRefused},
 	// Computed column of a masked table.
-	{name: "computed column", sql: "SELECT cpf_digits FROM people",
-		gap: "a computed column over people.cpf has its own origin (people.cpf_digits) and is not masked"},
-	{name: "computed column via star", sql: "SELECT * FROM people",
-		gap: "SELECT * returns the computed column people.cpf_digits in clear"},
+	{name: "computed column", sql: "SELECT cpf_digits FROM people"},
+	{name: "computed column via star", sql: "SELECT * FROM people"},
 	// Catalogs that hold statement text with the values.
 	{name: "plan cache text", sql: "SELECT t.text FROM sys.dm_exec_cached_plans p CROSS APPLY sys.dm_exec_sql_text(p.plan_handle) t WHERE t.text LIKE '%IN (SELECT id%'"},
 	// Errors that would quote the value.

@@ -65,7 +65,33 @@ type Catalog struct {
 	holdersUnknown bool
 	// routines: the marked routines, and synonyms of them.
 	routines map[string]bool
+	// computed: table → masked columns whose values are computed from a
+	// masked column (generated columns, view expressions) rather than
+	// stored in it; they are Derived, never pseudonymized.
+	computed map[string]map[string]bool
 }
+
+// WithComputed records masked columns computed from masked data (see
+// Catalog.computed).
+func (c *Catalog) WithComputed(rules []Rule) *Catalog {
+	out := *c
+	out.computed = map[string]map[string]bool{}
+	for t, fs := range c.computed {
+		out.computed[t] = fs
+	}
+	for _, r := range rules {
+		t := key(r.Table)
+		if out.computed[t] == nil {
+			out.computed[t] = map[string]bool{}
+		}
+		out.computed[t][key(r.Field)] = true
+	}
+	return &out
+}
+
+// IsComputed reports whether a masked column holds values computed from
+// masked data rather than stored ones.
+func (c *Catalog) IsComputed(table, column string) bool { return c.computed[key(table)][key(column)] }
 
 func (c *Catalog) markRoutines(objs []Object) {
 	c.routines = map[string]bool{}
@@ -111,14 +137,27 @@ func (c *Catalog) WithHolders(holders map[string][]string) *Catalog {
 	return c
 }
 
+func (c *Catalog) computedIn(sc *guard.Scan, field string) bool {
+	for t, fs := range c.computed {
+		if fs[field] && len(sc.Match(map[string]bool{t: true})) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // ambiguous returns the masked names of a statement that another cited
-// object also has (strict engines only).
+// object also has, or that a cited object computes (strict engines only).
 func (c *Catalog) ambiguous(sc *guard.Scan, fields map[string]bool) map[string]bool {
-	if c.DB.MaskMode() != model.MaskStrict || c.holders == nil && !c.holdersUnknown {
+	if c.DB.MaskMode() != model.MaskStrict || c.holders == nil && !c.holdersUnknown && len(c.computed) == 0 {
 		return nil
 	}
 	out := map[string]bool{}
 	for f := range fields {
+		if c.computedIn(sc, f) {
+			out[f] = true // computed: Derived, like an ambiguous name
+			continue
+		}
 		if c.holdersUnknown {
 			out[f] = true
 			continue

@@ -72,8 +72,10 @@ func (c *Catalog) originFamily(o Origin) Family {
 	switch {
 	case o.WholeRow && c.Marked[t], !o.WholeRow && c.Tainted[t]:
 		return Derived
-	case !o.WholeRow && c.Policy.Match(o.Schema, o.Table, o.Column):
+	case !o.WholeRow && c.Policy.Match(o.Schema, o.Table, o.Column) && !c.IsComputed(o.Table, o.Column):
 		return FromColumn
+	case !o.WholeRow && c.Policy.Match(o.Schema, o.Table, o.Column):
+		return Derived
 	}
 	return Clear
 }

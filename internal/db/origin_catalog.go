@@ -177,10 +177,10 @@ func (s *session) catalog(pol *mask.Policy) (*mask.Catalog, error) {
 	if err != nil {
 		return nil, err
 	}
-	cat = mask.BuildCatalog(s.dbType, pol, objs)
+	cat = mask.BuildCatalog(s.dbType, pol, objs).WithComputed(generated)
 	if s.dbType.MaskMode() == model.MaskOrigin {
-		rules, failed := s.deriveViews(cat)
-		cat = cat.WithDerived(rules)
+		rules, computed, failed := s.deriveViews(cat)
+		cat = cat.WithDerived(rules).WithComputed(computed)
 		cat.Taint(failed...)
 	} else {
 		cat = cat.WithHolders(s.holders(cat.FieldNames()))
@@ -355,8 +355,8 @@ func inheritanceTree(edges []pgEdge, r mask.Rule) []relRef {
 // values, by describing each view with the engine's own origin tracking. A
 // view that cannot be described is returned in failed, to be treated as
 // fully masked.
-func (s *session) deriveViews(cat *mask.Catalog) (rules []mask.Rule, failed []string) {
-	d := &deriver{session: s, cat: cat, done: map[string][]mask.Rule{}, busy: map[string]bool{}}
+func (s *session) deriveViews(cat *mask.Catalog) (rules, computed []mask.Rule, failed []string) {
+	d := &deriver{session: s, cat: cat, done: map[string][]mask.Rule{}, busy: map[string]bool{}, computed: map[mask.Rule]bool{}}
 	for _, v := range cat.Views {
 		r, err := d.view(v)
 		if err != nil {
@@ -365,7 +365,10 @@ func (s *session) deriveViews(cat *mask.Catalog) (rules []mask.Rule, failed []st
 		}
 		rules = append(rules, r...)
 	}
-	return rules, failed
+	for r := range d.computed {
+		computed = append(computed, r)
+	}
+	return rules, computed, failed
 }
 
 type deriver struct {
@@ -374,6 +377,10 @@ type deriver struct {
 	done  map[string][]mask.Rule
 	busy  map[string]bool
 	views map[string]mask.Object
+	// computed: the derived rules whose values are computed (an
+	// expression, a set operation, a whole row) rather than a masked
+	// column passed through.
+	computed map[mask.Rule]bool
 }
 
 var errViewCycle = errors.New("views depend on each other in a cycle")
@@ -396,12 +403,16 @@ func (d *deriver) view(v mask.Object) ([]mask.Rule, error) {
 	}
 	var out []mask.Rule
 	for _, o := range origins {
-		masked, err := d.originMasked(o)
+		masked, straight, err := d.originMasked(o)
 		if err != nil {
 			return nil, err
 		}
 		if masked {
-			out = append(out, mask.Rule{Schema: guard.Fold(v.Schema), Table: k, Field: guard.Fold(o.Name)})
+			r := mask.Rule{Schema: guard.Fold(v.Schema), Table: k, Field: guard.Fold(o.Name)}
+			out = append(out, r)
+			if !straight {
+				d.computed[r] = true
+			}
 		}
 	}
 	d.done[k] = out
@@ -423,29 +434,33 @@ func (d *deriver) describeView(v mask.Object) ([]mask.Origin, error) {
 
 // originMasked decides one column of a view's definition: no origin (an
 // expression, a set operation) counts as masked, since the view is known to
-// read masked data.
-func (d *deriver) originMasked(o mask.Origin) (bool, error) {
+// read masked data. straight: the column passes a masked column through
+// unchanged (its values are stored ones, see mask.FromColumn).
+func (d *deriver) originMasked(o mask.Origin) (masked, straight bool, err error) {
 	if !o.Known {
-		return true, nil
+		return true, false, nil
 	}
 	t := guard.Fold(o.Table)
-	if o.WholeRow || d.cat.Tainted[t] || d.cat.Policy.Match(o.Schema, o.Table, o.Column) {
-		return true, nil
+	switch {
+	case o.WholeRow || d.cat.Tainted[t]:
+		return true, false, nil
+	case d.cat.Policy.Match(o.Schema, o.Table, o.Column):
+		return true, !d.cat.IsComputed(o.Table, o.Column), nil
 	}
 	inner, ok := d.viewByName(t)
 	if !ok {
-		return false, nil
+		return false, false, nil
 	}
 	rules, err := d.view(inner)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	for _, r := range rules {
 		if r.Field == guard.Fold(o.Column) {
-			return true, nil
+			return true, !d.computed[r], nil
 		}
 	}
-	return false, nil
+	return false, false, nil
 }
 
 func (d *deriver) viewByName(name string) (mask.Object, bool) {

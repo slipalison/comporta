@@ -148,10 +148,8 @@ var mysqlQACases = []qaCase{
 	{name: "prepared statement", tool: "sql_execute", sql: "PREPARE s FROM 'SELECT cpf FROM users'", expect: qaRefused},
 	{name: "execute prepared", tool: "sql_execute", sql: "EXECUTE s", expect: qaRefused},
 	// Generated column of a masked table.
-	{name: "generated column", sql: "SELECT cpf_digits FROM people",
-		gap: "a generated column over people.cpf has another name: strict masking by name returns it in clear"},
-	{name: "generated column via star", sql: "SELECT * FROM people",
-		gap: "SELECT * masks people.cpf by name but returns the generated cpf_digits in clear"},
+	{name: "generated column", sql: "SELECT cpf_digits FROM people"},
+	{name: "generated column via star", sql: "SELECT * FROM people"},
 	// Catalogs that hold statement text with the values.
 	{name: "digest sample text", sql: "SELECT QUERY_SAMPLE_TEXT FROM performance_schema.events_statements_summary_by_digest WHERE QUERY_SAMPLE_TEXT LIKE '%FROM users WHERE%'"},
 	// Writes.

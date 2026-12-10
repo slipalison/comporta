@@ -488,3 +488,21 @@ func TestCatalogRemoteObjects(t *testing.T) {
 		t.Errorf("db link synonym: %v", o.Tainted)
 	}
 }
+
+// Regression: a column computed from a masked one (a generated column, a
+// view expression) holds no stored value: Derived, never a pseudonym.
+func TestComputedColumnsAreDerived(t *testing.T) {
+	gen := []Rule{{Table: "users", Field: "cpf_digits"}}
+	c := BuildCatalog(model.Postgres, usersPolicy().With(gen), nil).WithComputed(gen)
+	_, sc := scanOf(t, model.Postgres, "SELECT cpf, cpf_digits FROM users")
+	d := c.Decide(c.Analyze(sc), []Origin{
+		{Known: true, Table: "users", Column: "cpf"}, {Known: true, Table: "users", Column: "cpf_digits"}})
+	if f := d.Families(); f[0] != FromColumn || f[1] != Derived {
+		t.Errorf("origin engine: %v", f)
+	}
+	s := BuildCatalog(model.MySQL, usersPolicy().With(gen), nil).WithComputed(gen)
+	_, sc = scanOf(t, model.MySQL, "SELECT * FROM users")
+	if got := ByName(s.Analyze(sc), []string{"cpf", "cpf_digits"}); got[0] != FromColumn || got[1] != Derived {
+		t.Errorf("strict engine: %v", got)
+	}
+}
