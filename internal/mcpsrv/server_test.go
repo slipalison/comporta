@@ -179,6 +179,36 @@ func TestDescribeAndList(t *testing.T) {
 	failIf(t, !isErr || !strings.Contains(out, "not found"), "describe missing table: %s", out)
 }
 
+func TestListConnectionsMasks(t *testing.T) {
+	type listed struct {
+		Connections []struct {
+			Name          string   `json:"name"`
+			MaskedColumns []string `json:"masked_columns"`
+			MaskMode      string   `json:"mask_mode"`
+		} `json:"connections"`
+	}
+	conn := lojaConn()
+	conn.Masks = []model.Mask{{Object: "pedidos", Field: "cliente"}, {Object: "main.cadastro", Field: "cpf"}}
+	_, s := newFixture(t, conn)
+	out, isErr := callTool(t, s, "list_connections", nil)
+	var got listed
+	failIf(t, isErr || json.Unmarshal([]byte(out), &got) != nil || len(got.Connections) != 1, "list_connections: %s", out)
+	c := got.Connections[0]
+	failIf(t, !slices.Equal(c.MaskedColumns, []string{"pedidos.cliente", "main.cadastro.cpf"}) || c.MaskMode != "origin", "masked view: %+v", c)
+
+	// The instructions explain the codes and the two modes.
+	ins := s.InitializeResult().Instructions
+	for _, want := range []string{"masked_columns", "masked:", `"origin"`, `"strict"`, "MASKED:", "Do not try to work around masking"} {
+		failIf(t, !strings.Contains(ins, want), "instructions lack %q", want)
+	}
+
+	// Without masks the keys are left out.
+	_, s = newFixture(t, lojaConn())
+	out, _ = callTool(t, s, "list_connections", nil)
+	failIf(t, strings.Contains(out, "masked_columns") || strings.Contains(out, "mask_mode"), "no masks: %s", out)
+	failIf(t, !slices.Equal(maskedColumns([]model.Mask{{Object: "session:*"}}), []string{"session:*"}), "a mask without a field")
+}
+
 func TestHandlerRequiresToken(t *testing.T) {
 	f, _ := newFixture(t, lojaConn())
 	h := f.srv.Handler(map[string]string{"claude-code": "0123456789abcdef"})
