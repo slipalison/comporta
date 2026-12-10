@@ -42,6 +42,33 @@ type Result struct {
 	// Masked names the result columns whose values were replaced by
 	// pseudonyms (see Connection.Masks).
 	Masked []string `json:"masked,omitempty"`
+	// full holds the uncut value of cells cut at MaxCellChars, when the
+	// request asked for it.
+	full map[[2]int]any
+}
+
+// FullValue returns a cell's value before it was cut at MaxCellChars: a
+// pseudonym must come from the whole value, or two long values sharing
+// their first characters would get the same one.
+func (r *Result) FullValue(row, col int) any {
+	if v, ok := r.full[[2]int{row, col}]; ok {
+		return v
+	}
+	return r.Rows[row][col]
+}
+
+func (r *Result) keepFull(row, col int, v any) {
+	if r.full == nil {
+		r.full = map[[2]int]any{}
+	}
+	r.full[[2]int{row, col}] = v
+}
+
+// cut reports a value jsonValue shortened: only cut text is longer than
+// MaxCellChars (structured values that long come back as text).
+func cut(v any) bool {
+	s, ok := v.(string)
+	return ok && len(s) > MaxCellChars
 }
 
 type SQLRequest struct {
@@ -51,6 +78,9 @@ type SQLRequest struct {
 	ReturnsRows bool
 	DryRun      bool // run the write and roll it back
 	MaxRows     int
+	// KeepFull keeps the whole value of every cell cut at MaxCellChars
+	// (see Result.FullValue). Only masked statements pay for it.
+	KeepFull bool
 }
 
 // ErrNoDryRun is returned for dry_run on an engine without transactions.
@@ -147,7 +177,7 @@ func execute(ctx context.Context, q querier, req SQLRequest) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		return collect(rows, req.MaxRows)
+		return collect(rows, req.MaxRows, req.KeepFull)
 	}
 	r, err := q.ExecContext(ctx, req.Query, req.Args...)
 	if err != nil {
@@ -157,7 +187,7 @@ func execute(ctx context.Context, q querier, req SQLRequest) (*Result, error) {
 	return &Result{RowsAffected: &n}, nil
 }
 
-func collect(rows *sql.Rows, maxRows int) (*Result, error) {
+func collect(rows *sql.Rows, maxRows int, keepFull bool) (*Result, error) {
 	defer func() { _ = rows.Close() }()
 	types, err := rows.ColumnTypes()
 	if err != nil {
@@ -182,6 +212,9 @@ func collect(rows *sql.Rows, maxRows int) (*Result, error) {
 		}
 		for i, v := range vals {
 			vals[i] = jsonValue(v, types[i].DatabaseTypeName())
+			if keepFull && cut(vals[i]) {
+				res.keepFull(len(res.Rows), i, cellValue(v, types[i].DatabaseTypeName(), 0))
+			}
 		}
 		res.Rows = append(res.Rows, vals)
 	}
@@ -193,7 +226,11 @@ func collect(rows *sql.Rows, maxRows int) (*Result, error) {
 }
 
 // jsonValue turns driver values into something encoding/json renders well.
-func jsonValue(v any, dbTypeName string) any {
+func jsonValue(v any, dbTypeName string) any { return cellValue(v, dbTypeName, MaxCellChars) }
+
+// cellValue is jsonValue with text cut at limit bytes (no cut when limit
+// is 0: a masked value is hashed whole, see Result.FullValue).
+func cellValue(v any, dbTypeName string, limit int) any {
 	switch x := v.(type) {
 	case nil, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 		return x
@@ -203,58 +240,64 @@ func jsonValue(v any, dbTypeName string) any {
 		}
 		return x
 	case float32:
-		return jsonValue(float64(x), dbTypeName)
+		return cellValue(float64(x), dbTypeName, limit)
 	case string:
 		// Oracle's driver returns NUMBER as text; keep every digit, as a number.
 		if strings.EqualFold(dbTypeName, "NUMBER") && jsonNumberRe.MatchString(x) {
 			return json.Number(x)
 		}
-		return truncate(x)
+		return truncateAt(x, limit)
 	case []byte:
-		if strings.EqualFold(dbTypeName, "UNIQUEIDENTIFIER") && len(x) == 16 {
-			var u mssql.UniqueIdentifier
-			if u.Scan(x) == nil {
-				return u.String()
-			}
-		}
-		if utf8.Valid(x) {
-			return truncate(string(x))
-		}
-		return truncate("base64:" + base64.StdEncoding.EncodeToString(x))
+		return bytesValue(x, dbTypeName, limit)
 	case time.Time:
 		return x.Format(time.RFC3339Nano)
 	default:
-		return otherValue(v, dbTypeName)
+		return otherValue(v, dbTypeName, limit)
 	}
+}
+
+func bytesValue(x []byte, dbTypeName string, limit int) any {
+	if strings.EqualFold(dbTypeName, "UNIQUEIDENTIFIER") && len(x) == 16 {
+		var u mssql.UniqueIdentifier
+		if u.Scan(x) == nil {
+			return u.String()
+		}
+	}
+	if utf8.Valid(x) {
+		return truncateAt(string(x), limit)
+	}
+	return truncateAt("base64:"+base64.StdEncoding.EncodeToString(x), limit)
 }
 
 // otherValue handles what drivers like ClickHouse's return besides the
 // database/sql basics: pointers for Nullable columns, arrays, maps, decimals.
-func otherValue(v any, dbTypeName string) any {
+func otherValue(v any, dbTypeName string, limit int) any {
 	rv := reflect.ValueOf(v)
 	if rv.Kind() == reflect.Pointer {
 		if rv.IsNil() {
 			return nil
 		}
-		return jsonValue(rv.Elem().Interface(), dbTypeName)
+		return cellValue(rv.Elem().Interface(), dbTypeName, limit)
 	}
 	switch rv.Kind() {
 	case reflect.Slice, reflect.Array, reflect.Map, reflect.Struct:
-		if b, err := json.Marshal(v); err == nil && len(b) <= MaxCellChars {
+		if b, err := json.Marshal(v); err == nil && (limit == 0 || len(b) <= limit) {
 			return json.RawMessage(b)
 		}
 	}
 	if s, ok := v.(fmt.Stringer); ok {
-		return truncate(s.String())
+		return truncateAt(s.String(), limit)
 	}
-	return truncate(fmt.Sprint(v))
+	return truncateAt(fmt.Sprint(v), limit)
 }
 
-func truncate(s string) string {
-	if len(s) <= MaxCellChars {
+func truncate(s string) string { return truncateAt(s, MaxCellChars) }
+
+func truncateAt(s string, limit int) string {
+	if limit == 0 || len(s) <= limit {
 		return s
 	}
-	cut := MaxCellChars
+	cut := limit
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}

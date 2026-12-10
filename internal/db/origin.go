@@ -87,6 +87,7 @@ func RunMaskedSQL(ctx context.Context, pool *sql.DB, dbType model.DBType, req Ma
 			return nil, nil, err
 		}
 	}
+	req.KeepFull = st.Touches()
 	res, err := runOn(ctx, s.conn, dbType, req.SQLRequest)
 	if req.Write {
 		forgetCatalog(pool) // even a dry run: MySQL commits DDL implicitly

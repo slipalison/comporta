@@ -237,8 +237,8 @@ func (s *Server) runMaskedSQL(ctx context.Context, c *call, conn model.Connectio
 		if !m {
 			continue
 		}
-		for _, row := range res.Rows {
-			row[i] = s.pseudo.Token(row[i])
+		for r, row := range res.Rows {
+			row[i] = s.pseudo.Token(res.FullValue(r, i))
 		}
 		res.Masked = append(res.Masked, res.Columns[i].Name)
 	}

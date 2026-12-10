@@ -448,10 +448,7 @@ func TestMaskMatrixSQLitePseudonyms(t *testing.T) {
 	failIf(t, token("SELECT cpf FROM users WHERE id = 3") != nil, "NULL must stay null")
 	l1, l2 := token("SELECT cpf FROM users WHERE id = 5"), token("SELECT cpf FROM users WHERE id = 6")
 	failIf(t, !strings.HasPrefix(l1.(string), "masked:"), "long value not masked: %v", l1)
-	t.Run("long values distinct", func(t *testing.T) {
-		skipGap(t, "values longer than 4000 chars are truncated before the pseudonym is computed, so two values with the same first 4000 chars share a token")
-		failIf(t, l1 == l2, "long values that differ after 4000 chars share a token %v", l1)
-	})
+	failIf(t, l1 == l2, "long values that differ after 4000 chars share a token %v", l1)
 }
 
 // A connection without protected columns behaves exactly as before.
