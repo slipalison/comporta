@@ -35,7 +35,7 @@ func (c *Catalog) Decide(st *Statement, origins []Origin) Decision {
 			d.Masked[i] = c.originMasked(o)
 			continue
 		}
-		if c.unknownMasked(st, o) {
+		if c.unknownMasked(st, o) || (!trusted && st.StarOverMarked) {
 			d.Masked[i] = true
 			continue
 		}

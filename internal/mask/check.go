@@ -136,6 +136,11 @@ func matchAny(patterns []string, name string) bool {
 // Statement is one statement seen through the catalog.
 type Statement struct {
 	Scan *guard.Scan
+	// StarOverMarked: a selection * in a statement that reads a marked
+	// object. Where origins cannot be trusted (a SQLite compound select
+	// takes the first arm's names and origins), every column may carry a
+	// masked value.
+	StarOverMarked bool
 	// Fields are the masked names that count for this statement (see
 	// Catalog.fieldsFor).
 	Fields map[string]bool
@@ -156,6 +161,7 @@ type Statement struct {
 func (c *Catalog) Analyze(sc *guard.Scan) *Statement {
 	st := &Statement{Scan: sc, Cites: sc.Match(c.Marked)}
 	st.Fields = c.fieldsFor(st.Cites)
+	st.StarOverMarked = len(st.Cites) > 0 && selectionStar(sc)
 	st.Mentions = sc.Match(st.Fields)
 	st.CitesTainted = len(sc.Match(c.Tainted)) > 0
 	if len(st.Cites) > 0 {
