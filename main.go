@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/slipalison/comporta/internal/db"
+	"github.com/slipalison/comporta/internal/mask"
 	"github.com/slipalison/comporta/internal/mcpsrv"
 	"github.com/slipalison/comporta/internal/store"
 	"github.com/slipalison/comporta/internal/web"
@@ -200,7 +201,11 @@ func run(ctx context.Context) error {
 	}
 	defer reg.Close()
 
-	mcpServer := mcpsrv.New(st, reg, version, cfg.maxRowsCap)
+	maskKey, err := mask.DeriveKey(keys.Current)
+	if err != nil {
+		return err
+	}
+	mcpServer := mcpsrv.New(st, reg, version, cfg.maxRowsCap, mask.NewPseudonymizer(maskKey))
 	if err := mcpServer.Refresh(ctx); err != nil {
 		return fmt.Errorf("loading connections: %w", err)
 	}

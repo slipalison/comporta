@@ -15,6 +15,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/slipalison/comporta/internal/db"
+	"github.com/slipalison/comporta/internal/mask"
 	"github.com/slipalison/comporta/internal/model"
 	"github.com/slipalison/comporta/internal/store"
 )
@@ -55,7 +56,7 @@ func newFixture(t *testing.T, conn model.Connection) (*fixture, *mcp.ClientSessi
 	}
 	reg := db.NewRegistry(st.Path)
 	t.Cleanup(reg.Close)
-	srv := New(st, reg, "test", 50)
+	srv := New(st, reg, "test", 50, mask.NewPseudonymizer([]byte("test-mask-key-0123456789abcdef01")))
 	if err := srv.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}

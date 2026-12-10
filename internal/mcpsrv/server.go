@@ -22,6 +22,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/slipalison/comporta/internal/db"
+	"github.com/slipalison/comporta/internal/mask"
 	"github.com/slipalison/comporta/internal/model"
 	"github.com/slipalison/comporta/internal/store"
 )
@@ -41,18 +42,21 @@ type Server struct {
 	store  *store.Store
 	reg    *db.Registry
 	maxCap int
+	// pseudo turns masked values into tokens (see Connection.Masks).
+	pseudo *mask.Pseudonymizer
 
 	mu    sync.Mutex
 	tools []string
 }
 
-func New(st *store.Store, reg *db.Registry, version string, maxCap int) *Server {
+func New(st *store.Store, reg *db.Registry, version string, maxCap int, pseudo *mask.Pseudonymizer) *Server {
 	return &Server{
 		srv: mcp.NewServer(&mcp.Implementation{Name: "comporta", Title: "Comporta", Version: version},
 			&mcp.ServerOptions{Instructions: instructions}),
 		store:  st,
 		reg:    reg,
 		maxCap: maxCap,
+		pseudo: pseudo,
 	}
 }
 
