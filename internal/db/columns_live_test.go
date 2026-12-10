@@ -64,7 +64,7 @@ func liveListColumns(t *testing.T, c model.Connection, engine string) {
 		failIf(t, err != nil, "%s: %v", ddl, err)
 	}
 
-	got, err := r.ListColumns(ctx, c, "MaskLive", 300)
+	got, err := r.ListColumns(ctx, c, ColumnQuery{Q: "MaskLive", Limit: 300})
 	failIf(t, err != nil, "%v", err)
 	var labels []string
 	for _, col := range got.Columns {
@@ -85,8 +85,20 @@ func liveListColumns(t *testing.T, c model.Connection, engine string) {
 	}
 	failIf(t, suggested != 3 || !got.Columns[0].Suggested || got.Columns[3].Suggested, "suggested: %+v", got.Columns)
 
+	// The search is a bound pattern: "_" is literal, so "user_e" finds
+	// user_email and nothing like "userXe".
+	got, err = r.ListColumns(ctx, c, ColumnQuery{Q: "USER_E", Limit: 300})
+	failIf(t, err != nil || len(got.Columns) != 2, "underscore: %+v %v", got, err)
+	got, err = r.ListColumns(ctx, c, ColumnQuery{Q: "50%'", Limit: 300})
+	failIf(t, err != nil || len(got.Columns) != 0, "quote and percent: %+v %v", got, err)
+
+	// Masks matching no column, judged on the whole catalog.
+	masks := []model.Mask{{Object: "MASKLIVE_USERS", Field: "Cpf"}, {Object: "masklive_users", Field: "rg"}, {Object: "nowhere.masklive_users", Field: "cpf"}}
+	got, err = r.ListColumns(ctx, c, ColumnQuery{Q: "description", Masks: masks})
+	failIf(t, err != nil || got.Missing == nil || !slices.Equal(*got.Missing, masks[1:]), "missing: %+v %v", got, err)
+
 	// No system schema shows up in a full listing.
-	all, err := r.ListColumns(ctx, c, "", 0)
+	all, err := r.ListColumns(ctx, c, ColumnQuery{})
 	failIf(t, err != nil, "%v", err)
 	for _, col := range all.Columns {
 		schema, _, _ := strings.Cut(strings.ToLower(col.Object), ".")

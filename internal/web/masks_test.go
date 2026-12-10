@@ -14,6 +14,7 @@ import (
 
 	"github.com/slipalison/comporta/internal/db"
 	"github.com/slipalison/comporta/internal/entramock"
+	"github.com/slipalison/comporta/internal/mask"
 	"github.com/slipalison/comporta/internal/model"
 )
 
@@ -56,6 +57,14 @@ func TestMasksSavedAndAudited(t *testing.T) {
 	failIf(t, rec.Code != http.StatusOK, "replace: %d %s", rec.Code, rec.Body.String())
 	got := saved().Masks
 	failIf(t, len(got) != 2 || got[1].Field != "email", "replaced: %+v", got)
+	// A change of case only is saved and audited.
+	rec = e.do(t, http.MethodPut, path, connBody("loja", "sqlite", "", `[{"object":"users","field":"cpf"},{"object":"users","field":"EMAIL"}]`))
+	failIf(t, rec.Code != http.StatusOK || saved().Masks[1].Field != "EMAIL", "case change: %d %s", rec.Code, rec.Body.String())
+	// The key separates object and field: these two are not duplicates.
+	rec = e.do(t, http.MethodPut, path, connBody("loja", "sqlite", "", `[{"object":"a.b","field":"c"},{"object":"a","field":"bc"},{"object":"users","field":"cpf"},{"object":"users","field":"EMAIL"}]`))
+	failIf(t, rec.Code != http.StatusOK || len(saved().Masks) != 4, "distinct keys: %d %s", rec.Code, rec.Body.String())
+	rec = e.do(t, http.MethodPut, path, connBody("loja", "sqlite", "", `[{"object":"users","field":"cpf"},{"object":"users","field":"EMAIL"}]`))
+	failIf(t, rec.Code != http.StatusOK, "back: %d %s", rec.Code, rec.Body.String())
 
 	// Changing to a type that cannot mask, while columns are masked, is
 	// refused; whether the masks are kept or sent again.
@@ -79,7 +88,7 @@ func TestMasksSavedAndAudited(t *testing.T) {
 	}
 	joined := strings.Join(all, "\n")
 	for _, w := range []string{"masked: users.cpf, main.orders.card", "masks: added users.email; removed main.orders.card",
-		"masks: removed users.cpf, users.email"} {
+		"masks: added users.EMAIL; removed users.email", "masks: removed users.cpf, users.EMAIL"} {
 		failIf(t, !strings.Contains(joined, w), "audit lacks %q:\n%s", w, joined)
 	}
 
@@ -89,7 +98,7 @@ func TestMasksSavedAndAudited(t *testing.T) {
 
 func TestMasksValidation(t *testing.T) {
 	e := newEnv(t)
-	long := strings.Repeat("x", maxMaskName+1)
+	long := strings.Repeat("x", mask.MaxNameChars+1)
 	var many []string
 	for i := range maxMasks + 1 {
 		many = append(many, fmt.Sprintf(`{"object":"t","field":"c%d"}`, i))
@@ -112,6 +121,13 @@ func TestMasksValidation(t *testing.T) {
 		{"control character", "sqlite", e.target, `[{"object":"t","field":"c\u0000pf"}]`, "mask_invalid", "0"},
 		{"newline", "sqlite", e.target, `[{"object":"t\nx","field":"cpf"}]`, "mask_invalid", "0"},
 		{"two dots", "postgres", "postgres://h/db", `[{"object":"db.public.users","field":"cpf"}]`, "mask_invalid", "0"},
+		// What the engine (mask.Compile) would drop after splitting and
+		// unquoting: saving them would show columns as protected that are not.
+		{"trailing dot", "sqlite", e.target, `[{"object":"main.","field":"cpf"}]`, "mask_invalid", "0"},
+		{"empty quoted field", "sqlite", e.target, `[{"object":"users","field":"\"\""}]`, "mask_invalid", "0"},
+		{"empty brackets", "sqlserver", "sqlserver://h?database=x", `[{"object":"[]","field":"cpf"}]`, "mask_invalid", "0"},
+		{"empty schema", "postgres", "postgres://h/db", `[{"object":".users","field":"cpf"}]`, "mask_invalid", "0"},
+		{"dot in field", "postgres", "postgres://h/db", `[{"object":"t","field":"a"},{"object":"users","field":"a.cpf"}]`, "mask_invalid", "1"},
 	}
 	for _, tc := range cases {
 		rec := e.do(t, http.MethodPost, "/api/connections", connBody("x_"+strings.ReplaceAll(tc.name, " ", "_"), tc.typ, tc.dsn, tc.masks))
@@ -130,7 +146,7 @@ func TestMasksValidation(t *testing.T) {
 	failIf(t, rec.Code != http.StatusCreated || len(decodeBody[connView](t, rec).Masks) != maxMasks, "at the cap with duplicates: %d", rec.Code)
 	// One dot on SQL, a full-length name: fine.
 	rec = e.do(t, http.MethodPost, "/api/connections", connBody("dots", "postgres", "postgres://h/db",
-		`[{"object":"public.users","field":"`+strings.Repeat("y", maxMaskName)+`"}]`))
+		`[{"object":"public.users","field":"`+strings.Repeat("y", mask.MaxNameChars)+`"}]`))
 	failIf(t, rec.Code != http.StatusCreated, "one dot: %d %s", rec.Code, rec.Body.String())
 }
 
@@ -150,6 +166,7 @@ type columnsBody struct {
 	Supported bool           `json:"supported"`
 	Columns   []db.ColumnRef `json:"columns"`
 	Truncated bool           `json:"truncated"`
+	Missing   *[]model.Mask  `json:"missing"`
 	Error     string         `json:"error"`
 	Code      string         `json:"code"`
 	Field     string         `json:"field"`
@@ -174,10 +191,21 @@ func TestColumnsEndpoint(t *testing.T) {
 	res = decodeBody[columnsBody](t, e.do(t, http.MethodPost, "/api/columns", `{"id":`+itoa(created.ID)+`,"type":"sqlite","q":"desc"}`))
 	failIf(t, !res.OK || len(res.Columns) != 1 || res.Columns[0].Field != "description" || res.Columns[0].Suggested, "by id: %+v", res)
 
-	// A type that cannot mask: no connection is made.
-	raw := e.do(t, http.MethodPost, "/api/columns", `{"type":"redis","dsn":"redis://127.0.0.1:1/0"}`)
+	// Masks in the body: those matching no column come back, whatever q.
+	raw := e.do(t, http.MethodPost, "/api/columns", `{"type":"sqlite","dsn":"`+e.target+`","q":"name",`+
+		`"masks":[{"object":"USERS","field":"cpf"},{"object":"main.users","field":"rg"},{"object":"t","field":"id"}]}`)
 	res = decodeBody[columnsBody](t, raw)
-	failIf(t, !res.OK || res.Supported || res.Columns == nil || len(res.Columns) != 0 || !strings.Contains(raw.Body.String(), `"columns":[]`), "redis: %s", raw.Body.String())
+	failIf(t, !res.OK || len(res.Columns) != 1 || res.Missing == nil || len(*res.Missing) != 1 || (*res.Missing)[0] != (model.Mask{Object: "main.users", Field: "rg"}),
+		"missing: %s", raw.Body.String())
+	raw = e.do(t, http.MethodPost, "/api/columns", `{"type":"sqlite","dsn":"`+e.target+`","masks":[]}`)
+	failIf(t, !strings.Contains(raw.Body.String(), `"missing":[]`), "none missing: %s", raw.Body.String())
+	raw = e.do(t, http.MethodPost, "/api/columns", `{"type":"sqlite","dsn":"`+e.target+`"}`)
+	failIf(t, strings.Contains(raw.Body.String(), `"missing"`), "not asked: %s", raw.Body.String())
+
+	// A type that cannot mask: no connection is made.
+	raw = e.do(t, http.MethodPost, "/api/columns", `{"type":"redis","dsn":"redis://127.0.0.1:1/0","masks":[{"object":"a","field":"b"}]}`)
+	res = decodeBody[columnsBody](t, raw)
+	failIf(t, !res.OK || res.Supported || res.Columns == nil || len(res.Columns) != 0 || !strings.Contains(raw.Body.String(), `"columns":[]`) || res.Missing != nil, "redis: %s", raw.Body.String())
 
 	// Failures answer like a failed test.
 	res = decodeBody[columnsBody](t, e.do(t, http.MethodPost, "/api/columns", `{"type":"sqlite","dsn":"`+e.st.Path+`"}`))
@@ -231,9 +259,12 @@ func TestColumnsSavedEntraSecret(t *testing.T) {
 
 // The body limit leaves room for the largest valid list of masks.
 func TestMaxBodyFitsMasks(t *testing.T) {
+	// Four-byte characters at full length, the worst case the validation
+	// accepts.
+	wide := func(n int) string { return strings.Repeat("\U0001F600", n) }
 	masks := make([]model.Mask, maxMasks)
 	for i := range masks {
-		masks[i] = model.Mask{Object: strings.Repeat("o", 90) + "." + strings.Repeat("t", maxMaskName-91), Field: strings.Repeat("f", maxMaskName)}
+		masks[i] = model.Mask{Object: wide(90) + "." + wide(mask.MaxNameChars-91), Field: wide(mask.MaxNameChars)}
 	}
 	b, _ := json.Marshal(masks)
 	failIf(t, len(b)+4096 > maxBody, "maxBody %d is too small for %d bytes of masks", maxBody, len(b))
