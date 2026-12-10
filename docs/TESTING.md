@@ -76,6 +76,15 @@ COMPORTA_TEST_MASK_POSTGRES='postgres://postgres:pass@127.0.0.1:15434/postgres?s
 go test ./internal/mcpsrv/ -run LiveMask -v
 ```
 
+The QA matrix in `internal/mcpsrv/mask_qa_*_live_test.go` (SQL Server,
+MySQL/MariaDB, ClickHouse) goes through the MCP tools and also searches every
+response for reversible forms of the stored values (reversed, case, digits,
+split, hex, base64). The SQL Server one expects the DSN to name a database
+`qa`, with a second database `qa2` on the same server. Cases that document a
+known gap are skipped; `COMPORTA_QA_RUN_GAPS=1` runs them, and
+`COMPORTA_QA_VERBOSE=1` logs every response. The scanner-level counterpart,
+without a database, is `internal/mask/qa_dialect_test.go`.
+
 ## Microsoft Entra ID, live
 
 There is no Azure tenant in these tests. The Entra side is `internal/entramock`, a local TLS stand-in for the endpoints MSAL calls (`login.microsoftonline.com`): it checks the client credentials grant (tenant, client id, scope, secret or signed certificate assertion), answers with Entra's `AADSTS` errors, and issues whatever token the test chooses. Real servers in Docker accept that token as the password, over TLS with certificates signed by a throwaway CA that the client verifies.
