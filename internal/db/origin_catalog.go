@@ -55,8 +55,10 @@ const oracleViewsQuery = `SELECT v.owner, v.view_name, 'view',
 	CASE WHEN v.text_length <= 4000 THEN v.text_vc END
 	FROM all_views v JOIN all_users u ON u.username = v.owner WHERE u.oracle_maintained = 'N'
 	UNION ALL
-	SELECT s.owner, s.synonym_name, 'synonym', s.table_owner || '.' || s.table_name
-	FROM all_synonyms s JOIN all_users u ON u.username = s.table_owner WHERE u.oracle_maintained = 'N'`
+	SELECT s.owner, s.synonym_name, 'synonym',
+	  s.table_owner || '.' || s.table_name || CASE WHEN s.db_link IS NOT NULL THEN '@' || s.db_link END
+	FROM all_synonyms s LEFT JOIN all_users u ON u.username = s.table_owner
+	WHERE s.db_link IS NOT NULL OR u.oracle_maintained = 'N'`
 
 const oracleSourceQuery = `SELECT s.owner, s.name, s.text FROM all_source s
 	JOIN all_users u ON u.username = s.owner

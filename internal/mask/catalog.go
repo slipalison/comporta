@@ -3,6 +3,7 @@ package mask
 import (
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/slipalison/comporta/internal/guard"
 	"github.com/slipalison/comporta/internal/model"
@@ -141,7 +142,9 @@ func BuildCatalog(dbType model.DBType, pol *Policy, objs []Object) *Catalog {
 	for i, o := range objs {
 		if o.Known {
 			sc, err := guard.ScanSQL(dbType, o.Definition)
-			if err == nil {
+			// An object that reads another database (or a synonym of one)
+			// cannot be seen through: it is treated as unreadable.
+			if err == nil && sc.RemoteName() == "" && !(o.Kind == KindSynonym && strings.Contains(o.Definition, "@")) {
 				scans[i] = sc
 			}
 		}

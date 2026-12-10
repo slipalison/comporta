@@ -166,6 +166,26 @@ func TestScanPositionalInserts(t *testing.T) {
 	}
 }
 
+func TestScanRemoteName(t *testing.T) {
+	for _, tc := range []struct {
+		db        model.DBType
+		sql, want string
+	}{
+		{model.SQLServer, "SELECT doc FROM qa2.dbo.v_x", "QA2.DBO.V_X"},
+		{model.SQLServer, "SELECT * FROM srv.qa2.dbo.users", "SRV.QA2.DBO.USERS"},
+		{model.SQLServer, "SELECT * FROM qa2..users", "QA2..USERS"},
+		{model.SQLServer, "SELECT [qa2].[dbo].f_x()", "qa2.dbo.F_X"},
+		{model.SQLServer, "SELECT u.cpf FROM dbo.users u", ""},
+		{model.Oracle, "SELECT * FROM users@remote", "USERS@REMOTE"},
+		{model.Oracle, "SELECT * FROM app.users", ""},
+		{model.Postgres, "SELECT a.b.c FROM t", ""},
+	} {
+		if got := mustScan(t, tc.db, tc.sql).RemoteName(); got != tc.want {
+			t.Errorf("%s %s: %q, want %q", tc.db, tc.sql, got, tc.want)
+		}
+	}
+}
+
 func TestScanCallArgs(t *testing.T) {
 	s := mustScan(t, model.ClickHouse, "SELECT dictGet('db.d', 'a', 1), joinGet(db.`j`, 'b', 2), dictGet(concat('d_', 'u'), 'c', 3), dictHas('d')")
 	want := []Call{{"dictget", "db.d"}, {"joinget", "DB.j"}, {"dictget", ""}, {"concat", "d_"}, {"dicthas", "d"}}

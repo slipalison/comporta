@@ -321,6 +321,55 @@ func (s *Scan) Verb() string {
 	return s.toks[0].text
 }
 
+// RemoteName returns the first name that reaches outside the connection's
+// database, as written, or "": on SQL Server a name of three or four parts
+// (db.schema.object, server.db.schema.object, db..object); on Oracle a name
+// with a database link (users@link). Column names of three parts
+// (schema.table.column) count too.
+func (s *Scan) RemoteName() string {
+	for i := range s.toks {
+		switch s.db {
+		case model.SQLServer:
+			if n, end := s.dottedParts(i); n >= 3 {
+				return s.span(i, end)
+			}
+		case model.Oracle:
+			if t := s.toks[i]; t.kind == tkOther && t.text == "@" && i > 0 && s.isName(i-1) && s.isName(i+1) {
+				return s.toks[i-1].text + "@" + s.toks[i+1].text
+			}
+		}
+	}
+	return ""
+}
+
+// dottedParts counts the parts of the dotted name that starts at i (an
+// empty part, as in db..t, counts) and returns where it ends; 0 when i does
+// not start one.
+func (s *Scan) dottedParts(i int) (int, int) {
+	if !s.isName(i) || (i > 0 && s.kind(i-1) == tkDot) {
+		return 0, i
+	}
+	n, j := 1, i
+	for s.kind(j+1) == tkDot {
+		j++
+		n++
+		if s.isName(j + 1) {
+			j++
+		}
+	}
+	return n, j
+}
+
+func (s *Scan) isName(i int) bool { k := s.kind(i); return k == tkWord || k == tkIdent }
+
+func (s *Scan) span(from, to int) string {
+	var b strings.Builder
+	for k := from; k <= to && k < len(s.toks); k++ {
+		b.WriteString(s.toks[k].text)
+	}
+	return b.String()
+}
+
 // Word returns the i-th code token when it is a word (upper case), or "".
 func (s *Scan) Word(i int) string { return s.word(i) }
 

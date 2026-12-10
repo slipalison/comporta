@@ -271,6 +271,10 @@ func TestCheckOriginAndWrites(t *testing.T) {
 		{model.MySQL, "LOAD DATA INFILE '/tmp/u' INTO TABLE orders", "LOAD is not available"},
 		{model.SQLServer, "BULK INSERT orders FROM '/tmp/u'", "BULK is not available"},
 		{model.Postgres, "SELECT pg_read_file('/tmp/u')", "pg_read_file() is not available"},
+		// Regression: objects of another database are not in the catalog.
+		{model.SQLServer, "SELECT doc FROM qa2.dbo.v_x", "reaches outside"},
+		{model.SQLServer, "INSERT INTO orders (id, note) SELECT id, doc FROM qa2.dbo.v_x", "reaches outside"},
+		{model.Oracle, "SELECT * FROM v_x@remote", "reaches outside"},
 		// Regression: session state outlives the call on a pooled connection
 		// and can change how the server reads later statements.
 		{model.MySQL, "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'", "SET is not available"},
@@ -465,5 +469,22 @@ func TestGeneratedRules(t *testing.T) {
 		if !got[k] {
 			t.Errorf("missing %s in %v", k, got)
 		}
+	}
+}
+
+// Regression: a view or synonym that reads another database cannot be seen
+// through, whatever it names.
+func TestCatalogRemoteObjects(t *testing.T) {
+	c := BuildCatalog(model.SQLServer, usersPolicy(), []Object{
+		view("v_far", "CREATE VIEW v_far AS SELECT doc FROM qa2.dbo.v_x"),
+		{Name: "s_far", Kind: KindSynonym, Known: true, Definition: "[qa2].[dbo].[v_x]"},
+		{Name: "s_near", Kind: KindSynonym, Known: true, Definition: "[dbo].[orders]"},
+	})
+	if !c.Tainted["v_far"] || !c.Tainted["s_far"] || c.Marked["s_near"] {
+		t.Errorf("marked %v tainted %v", c.Marked, c.Tainted)
+	}
+	o := BuildCatalog(model.Oracle, usersPolicy(), []Object{{Name: "s_link", Kind: KindSynonym, Known: true, Definition: "APP.ORDERS@REMOTE"}})
+	if !o.Tainted["s_link"] {
+		t.Errorf("db link synonym: %v", o.Tainted)
 	}
 }

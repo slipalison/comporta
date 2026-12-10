@@ -269,6 +269,9 @@ func (c *Catalog) checkDenied(st *Statement) error {
 	if r := c.checkSession(st); r != nil {
 		return r
 	}
+	if n := st.Scan.RemoteName(); n != "" {
+		return refuse("%s reaches outside the connection's database, whose masked columns and views the gateway cannot see, so it is not available on a connection with masked columns. Use names of this database (schema.object at most).", n)
+	}
 	if r := c.checkStatementText(st); r != nil {
 		return r
 	}
