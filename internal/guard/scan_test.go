@@ -220,3 +220,20 @@ func TestScanDoesNotChangeClassification(t *testing.T) {
 		t.Fatalf("E-string content is not code: %+v %v", a, err)
 	}
 }
+
+// Regression: escapes decode as the server decodes them, so the names
+// they spell are seen.
+func TestScanEscapedNames(t *testing.T) {
+	for db, qs := range map[model.DBType][]string{
+		model.ClickHouse: {"SELECT `cp\\x66` FROM t", "SELECT 'c\\x70\\x66'", "SELECT \"c\\p\\x66\""},
+		model.Postgres:   {"SELECT E'cp\\x66'", "SELECT E'\\143pf'", "SELECT E'\\u0063pf'", "SELECT E'c\\160f'", `SELECT U&"\0063pf" FROM t`},
+		model.MySQL:      {"SELECT 'c\\pf'", "SELECT \"cp\\f\" = 'x'"},
+		model.Oracle:     {"SELECT UNISTR('\\0063pf') FROM dual"},
+	} {
+		for _, q := range qs {
+			if got := mustScan(t, db, q).Match(map[string]bool{"cpf": true}); len(got) == 0 {
+				t.Errorf("%s %s: cpf not seen", db, q)
+			}
+		}
+	}
+}

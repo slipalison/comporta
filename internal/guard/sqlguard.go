@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/slipalison/comporta/internal/model"
@@ -65,6 +66,10 @@ type token struct {
 	// unicode marks a PostgreSQL U&'...' or U&"..." whose \XXXX escapes
 	// are decoded later (they may be followed by UESCAPE).
 	unicode bool
+	// raw is the content with the backslashes of escapes only dropped
+	// (\x66 as x66), when that differs from text: names are looked for in
+	// both, in case the server decodes an escape differently.
+	raw string
 }
 
 var readLeaders = []string{"SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "VALUES", "TABLE", "("}
@@ -394,30 +399,111 @@ func (l lexer) quoted(open byte, start, end int, backslash bool) *token {
 	}
 	body := l.s[start+1 : end-1]
 	body = strings.ReplaceAll(body, string([]byte{closing, closing}), string(closing))
-	if backslash {
-		body = unbackslash(body)
+	raw := ""
+	if backslash && strings.Contains(body, "\\") {
+		raw = strings.ReplaceAll(strings.ReplaceAll(body, "\\\\", "\x00"), "\\", "")
+		raw = strings.ReplaceAll(raw, "\x00", "\\")
+		body = l.unbackslash(body)
 	}
 	kind := tkIdent
 	if open == '\'' || (open == '"' && l.db == model.MySQL) {
 		kind = tkString
 	}
-	return &token{kind: kind, text: body}
+	if l.db == model.Oracle && kind == tkString && strings.Contains(body, "\\") {
+		raw = unescapeUnicode(body, '\\') // what UNISTR('\0063pf') makes of it
+	}
+	return &token{kind: kind, text: body, raw: raw}
 }
 
-// unbackslash drops the backslash of every escape. It is only used to find
-// names inside literals, so "\n" becoming "n" is fine.
-func unbackslash(s string) string {
+// unbackslash decodes the backslash escapes of a literal or quoted name as
+// the server does, so that the names inside are seen: ClickHouse reads
+// `cp\x66` as cpf, PostgreSQL E'\x63pf' and E'\143pf' too.
+func (l lexer) unbackslash(s string) string {
 	if !strings.Contains(s, "\\") {
 		return s
 	}
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' && i+1 < len(s) {
-			i++
+		if s[i] != '\\' || i+1 == len(s) {
+			b.WriteByte(s[i])
+			continue
 		}
-		b.WriteByte(s[i])
+		i++
+		if n := l.numericEscape(s[i:], &b); n > 0 {
+			i += n - 1
+			continue
+		}
+		if c, ok := simpleEscapes[l.db][s[i]]; ok {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte(s[i])
+		}
 	}
 	return b.String()
+}
+
+// simpleEscapes are each dialect's one-letter escapes; any other \c is c
+// (MySQL keeps \% and \_ as two characters, which changes no name).
+var simpleEscapes = map[model.DBType]map[byte]byte{
+	model.MySQL:      {'0': 0, 'b': 8, 'n': '\n', 'r': '\r', 't': '\t', 'Z': 26},
+	model.ClickHouse: {'0': 0, 'a': 7, 'b': 8, 'f': 12, 'n': '\n', 'r': '\r', 't': '\t', 'v': 11},
+	model.Postgres:   {'b': 8, 'f': 12, 'n': '\n', 'r': '\r', 't': '\t'},
+}
+
+// numericEscape decodes the escape after a backslash at the start of s when
+// it is numeric (ClickHouse \xHH; PostgreSQL \xH[H], \ooo, \uXXXX,
+// \UXXXXXXXX) and returns how many bytes it used, or 0.
+func (l lexer) numericEscape(s string, b *strings.Builder) int {
+	type form struct {
+		lead      byte
+		base, min int
+		max       int
+	}
+	var forms []form
+	switch l.db {
+	case model.ClickHouse:
+		forms = []form{{'x', 16, 2, 2}}
+	case model.Postgres:
+		forms = []form{{'x', 16, 1, 2}, {'u', 16, 4, 4}, {'U', 16, 8, 8}, {0, 8, 1, 3}}
+	}
+	for _, f := range forms {
+		start := 0
+		if f.lead != 0 {
+			if s[0] != f.lead {
+				continue
+			}
+			start = 1
+		}
+		end := start
+		for end < len(s) && end-start < f.max && digitIn(s[end], f.base) {
+			end++
+		}
+		if end-start < f.min {
+			continue
+		}
+		v, err := strconv.ParseUint(s[start:end], f.base, 32)
+		if err != nil {
+			continue
+		}
+		if f.lead == 'u' || f.lead == 'U' {
+			b.WriteRune(rune(v)) // #nosec G115 -- at most 8 hex digits; invalid runes become U+FFFD
+		} else {
+			b.WriteByte(byte(v)) // #nosec G115 -- at most two hex or three octal digits
+		}
+		return end
+	}
+	return 0
+}
+
+func digitIn(c byte, base int) bool {
+	switch {
+	case c >= '0' && c <= '7':
+		return true
+	case c == '8' || c == '9':
+		return base == 16
+	}
+	c |= 0x20
+	return base == 16 && c >= 'a' && c <= 'f'
 }
 
 // span returns the first index from i whose byte does not satisfy ok.

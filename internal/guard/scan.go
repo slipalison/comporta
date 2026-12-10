@@ -128,12 +128,21 @@ func (s *Scan) addNames(t token) {
 	case tkWord:
 		s.names[Fold(t.text)] = true
 	case tkString, tkIdent, tkComment:
-		if whole := Fold(strings.TrimSpace(t.text)); whole != "" && utf8.RuneCountInString(whole) <= 256 {
-			s.names[whole] = true
+		s.addText(t.text)
+		if t.raw != "" {
+			s.addText(t.raw)
 		}
-		for _, w := range literalWords(t.text) {
-			s.names[w] = true
-		}
+	}
+}
+
+// addText adds the names in a literal, quoted name or comment: the whole
+// text and every word in it.
+func (s *Scan) addText(text string) {
+	if whole := Fold(strings.TrimSpace(text)); whole != "" && utf8.RuneCountInString(whole) <= 256 {
+		s.names[whole] = true
+	}
+	for _, w := range literalWords(text) {
+		s.names[w] = true
 	}
 }
 
