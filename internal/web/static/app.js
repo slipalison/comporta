@@ -772,6 +772,9 @@ const maskField = $("#mask-field");
 const maskChips = $("#mask-chips");
 const maskMore = $("#mask-more");
 const maskChoose = $("#mask-choose");
+// The "+N more" toggle: aria-expanded is the one place its state lives.
+const maskOpen = () => maskMore.getAttribute("aria-expanded") === "true";
+const setMaskOpen = (open) => maskMore.setAttribute("aria-expanded", String(open));
 
 function maskMode(type) {
   const mode = state.meta.db_types[type]?.mask;
@@ -800,8 +803,8 @@ function renderMasks() {
   const n = state.masks.length;
   const shown = maskChipsShown();
   const rest = n - shown;
-  if (rest <= 0) maskMore.setAttribute("aria-expanded", "false");
-  const open = maskMore.getAttribute("aria-expanded") === "true";
+  if (rest <= 0) setMaskOpen(false);
+  const open = maskOpen();
   maskChips.innerHTML = (open ? state.masks : state.masks.slice(0, shown)).map(maskChip).join("");
   maskChips.hidden = n === 0;
   $("#mask-none").hidden = n > 0;
@@ -831,7 +834,7 @@ maskChips.addEventListener("click", (e) => {
   (xs[i] || xs[i - 1] || maskChoose).focus();
 });
 maskMore.addEventListener("click", () => {
-  maskMore.setAttribute("aria-expanded", String(maskMore.getAttribute("aria-expanded") !== "true"));
+  setMaskOpen(!maskOpen());
   renderMasks();
 });
 maskChoose.addEventListener("click", () => openPicker());
@@ -920,7 +923,7 @@ function openForm(c) {
   for (const op of OPS) $(`#c-${op.key}`).checked = !!c?.[op.field];
   $("#c-enabled").checked = c ? c.enabled : true;
   setMasks(c?.masks || []);
-  maskMore.setAttribute("aria-expanded", "false");
+  setMaskOpen(false);
   onTypeChange();
   state.formDirty = false;
   dlg.showModal();
