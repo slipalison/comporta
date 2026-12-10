@@ -65,8 +65,8 @@ type confCase struct {
 
 type confResult struct {
 	Columns []confColumnName `json:"columns"`
-	Rows   [][]any  `json:"rows"`
-	Masked []string `json:"masked"`
+	Rows    [][]any          `json:"rows"`
+	Masked  []string         `json:"masked"`
 }
 
 func (l *qaLive) runConf(cases []confCase) {

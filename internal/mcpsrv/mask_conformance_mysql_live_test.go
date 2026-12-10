@@ -15,7 +15,9 @@ import (
 //
 //	COMPORTA_TEST_MASK_MYSQL=mysql://root:pass@127.0.0.1:13308/app
 //	COMPORTA_TEST_MASK_MARIADB=mysql://root:pass@127.0.0.1:13309/app
-func TestLiveMaskConformanceMySQL(t *testing.T) { liveMaskConformanceMySQL(t, "COMPORTA_TEST_MASK_MYSQL") }
+func TestLiveMaskConformanceMySQL(t *testing.T) {
+	liveMaskConformanceMySQL(t, "COMPORTA_TEST_MASK_MYSQL")
+}
 func TestLiveMaskConformanceMariaDB(t *testing.T) {
 	liveMaskConformanceMySQL(t, "COMPORTA_TEST_MASK_MARIADB")
 }
