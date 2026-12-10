@@ -107,6 +107,48 @@ func (c *Catalog) markRoutines(objs []Object) {
 	}
 }
 
+// relFields returns the masked names of a relation known by its schema and
+// name: the rules for that schema.table (a rule without schema matches any
+// schema), or for a marked object the policy does not name (a materialized
+// view), the names it carries.
+func (c *Catalog) relFields(schema, name string) map[string]bool {
+	out := map[string]bool{}
+	if c.Policy.Tables()[key(name)] {
+		for _, r := range c.Policy.TableRules(schema, name) {
+			out[r.Field] = true
+		}
+		return out
+	}
+	if c.Marked[key(name)] {
+		return c.fieldsOf([]string{name})
+	}
+	return out
+}
+
+// PlanDecidesMentions reports whether the statement's mentions of masked
+// names can be left to the plan (PostgreSQL): it names only tables of the
+// policy and masked columns of theirs, so the plan's schema-qualified
+// relations tell whether the mention reads a masked column (public.contacts
+// is not the protected crm.contacts). A mention through a view or routine
+// is not visible in the plan and is decided by name.
+func (c *Catalog) PlanDecidesMentions(st *Statement) bool {
+	if c.DB != model.Postgres || len(st.Mentions) == 0 {
+		return false
+	}
+	tables := c.Policy.Tables()
+	for _, o := range st.Cites {
+		if !tables[key(o)] || c.derived[key(o)] != nil {
+			return false // a view: its derived columns are not in the plan
+		}
+	}
+	for _, m := range st.Mentions {
+		if !c.fields[m] {
+			return false
+		}
+	}
+	return true
+}
+
 // FieldNames lists the masked names objects carry, sorted.
 func (c *Catalog) FieldNames() []string {
 	set := map[string]bool{}

@@ -154,8 +154,25 @@ func (s *session) planTaint(ctx context.Context, cat *mask.Catalog, st *mask.Sta
 
 // checkPgWrite refuses a PostgreSQL write whose plan computes something
 // from masked data it could store elsewhere (row_to_json(u), u::text, ...).
+// writeQuery is what to explain for a write: CREATE VIEW cannot be
+// explained, so its query is explained instead.
+func writeQuery(query string) string {
+	if sc, err := guard.ScanSQL(model.Postgres, query); err == nil {
+		if body := sc.ViewQuery(query); body != "" {
+			return body
+		}
+	}
+	return query
+}
+
 func (s *session) checkPgWrite(ctx context.Context, cat *mask.Catalog, st *mask.Statement, req MaskedSQL) error {
-	plan, err := s.pgExplain(ctx, req.Query, len(req.Args))
+	plan, err := s.pgExplain(ctx, writeQuery(req.Query), len(req.Args))
+	if err == nil && cat.PlanDecidesMentions(st) {
+		var named bool
+		if named, err = cat.PlanMentionsMasked(plan, st); err == nil && named {
+			return &mask.Refusal{Reason: fmt.Sprintf("writes and DDL cannot name masked columns (%s, also in strings and comments): the value would be copied where it is no longer masked. Remove them from the command.", strings.Join(st.Mentions, ", "))}
+		}
+	}
 	if err == nil {
 		var tainted bool
 		if tainted, err = cat.PlanWriteTaint(plan, st); err == nil && !tainted {

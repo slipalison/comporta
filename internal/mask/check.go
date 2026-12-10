@@ -404,7 +404,7 @@ func (c *Catalog) checkWrite(an guard.Analysis, st *Statement) error {
 	if t := c.positionalInsert(st); t != "" {
 		return refuse("an INSERT into %s without a column list would write values into its masked columns by position. List the columns you write, without the masked ones.", t)
 	}
-	if len(st.Mentions) > 0 {
+	if len(st.Mentions) > 0 && !c.PlanDecidesMentions(st) {
 		return refuse("writes and DDL cannot name masked columns (%s, also in strings and comments): the value would be copied where it is no longer masked. Remove them from the command.", list(st.Mentions))
 	}
 	if len(st.Cites) == 0 {

@@ -323,9 +323,11 @@ func TestCheckOriginAndWrites(t *testing.T) {
 		{model.Postgres, "CREATE TABLE t3 (id int, function text, type text)", ""},
 		// Writes.
 		{model.Postgres, "UPDATE users SET name = 'x' WHERE id = 1", ""},
-		{model.Postgres, "UPDATE users SET name = 'x' WHERE cpf = '1'", "cannot name masked columns (cpf"},
-		{model.Postgres, `UPDATE users SET name = U&"\0063pf"`, "cannot name masked columns (cpf"},
-		{model.Postgres, "INSERT INTO users (id, name, cpf) VALUES (1, 'a', 'b')", "cannot name masked columns"},
+		{model.SQLServer, "UPDATE users SET name = 'x' WHERE cpf = '1'", "cannot name masked columns (cpf"},
+		// PostgreSQL leaves mentions of a policy table's masked columns to the
+		// plan, which names relations with their schema (see PlanDecidesMentions).
+		{model.Postgres, `UPDATE users SET name = U&"\0063pf"`, ""},
+		{model.SQLServer, "INSERT INTO users (id, name, cpf) VALUES (1, 'a', 'b')", "cannot name masked columns"},
 		{model.Postgres, "INSERT INTO log SELECT * FROM users", "with *"},
 		{model.Postgres, "UPDATE orders SET note = (SELECT u.* FROM users u LIMIT 1)::text", "with *"},
 		{model.Postgres, "DELETE FROM users WHERE id = 1 RETURNING *", "with *"},
@@ -530,5 +532,57 @@ func TestComputedColumnsAreDerived(t *testing.T) {
 	_, sc = scanOf(t, model.MySQL, "SELECT * FROM users")
 	if got := ByName(s.Analyze(sc), []string{"cpf", "cpf_digits"}); got[0] != FromColumn || got[1] != Derived {
 		t.Errorf("strict engine: %v", got)
+	}
+}
+
+// PostgreSQL leaves a mention of a policy table's masked column to the plan
+// (schema-qualified); a mention through a view is decided by name.
+func TestPlanDecidesMentions(t *testing.T) {
+	pol := Compile([]model.Mask{{Object: "crm.contacts", Field: "tax_id"}, {Object: "users", Field: "cpf"}})
+	c := BuildCatalog(model.Postgres, pol, []Object{view("v_users", "SELECT cpf AS doc FROM users")}).
+		WithDerived([]Rule{{Table: "v_users", Field: "doc"}})
+	for q, want := range map[string]bool{
+		"UPDATE orders SET note = (SELECT tax_id FROM public.contacts LIMIT 1)": true,
+		"UPDATE orders SET note = (SELECT doc FROM v_users LIMIT 1)":            false,
+		"UPDATE orders SET note = 'x'":                                          false,
+	} {
+		_, sc := scanOf(t, model.Postgres, q)
+		if got := c.PlanDecidesMentions(c.Analyze(sc)); got != want {
+			t.Errorf("%s: %v, want %v", q, got, want)
+		}
+	}
+	if !c.PlanDecidesMentions(c.Analyze(mustScanOf(t, "UPDATE orders SET note = (SELECT cpf FROM users LIMIT 1)"))) {
+		t.Error("a policy table's column")
+	}
+	if got := c.relFields("public", "contacts"); len(got) != 0 {
+		t.Errorf("public.contacts is not crm.contacts: %v", got)
+	}
+	if got := c.relFields("crm", "contacts"); !got["tax_id"] {
+		t.Errorf("crm.contacts: %v", got)
+	}
+}
+
+func mustScanOf(t *testing.T, q string) *guard.Scan {
+	t.Helper()
+	_, sc := scanOf(t, model.Postgres, q)
+	return sc
+}
+
+// A write that calls a routine reading masked data is refused on every
+// engine, PostgreSQL included (its planner may fold the call into a
+// constant), and a read that calls it masks what has no origin.
+func TestRoutineCallsEveryEngine(t *testing.T) {
+	objs := []Object{{Name: "f_imm", Kind: KindRoutine, Definition: "SELECT cpf FROM users WHERE id = $1", Known: true}}
+	for _, db := range []model.DBType{model.Postgres, model.SQLServer, model.SQLite, model.MySQL} {
+		c := BuildCatalog(db, usersPolicy(), objs)
+		an, sc := scanOf(t, db, "UPDATE orders SET note = f_imm(1) WHERE id = 1")
+		err := c.Check(an, c.Analyze(sc))
+		if err == nil || !strings.Contains(err.Error(), "could store it where it is no longer masked") {
+			t.Errorf("%s: %v", db, err)
+		}
+		_, sc = scanOf(t, db, "SELECT upper(f_imm(1)) AS x")
+		if d := c.Decide(c.Analyze(sc), []Origin{{Name: "x"}}); !d.Masked[0] {
+			t.Errorf("%s: read of f_imm not masked", db)
+		}
 	}
 }

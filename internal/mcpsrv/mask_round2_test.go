@@ -123,7 +123,7 @@ func TestMaskRound2SQLiteFolding(t *testing.T) {
 	m.run([]matrixCase{
 		{name: "quoted upper", sql: `SELECT upper("CPF") AS x FROM users`, want: wantDerived, cols: []string{"x"}},
 		{name: "bracket mixed", sql: "SELECT upper([Cpf]) AS x FROM users", want: wantDerived, cols: []string{"x"}},
-		{name: "zero width", sql: "SELECT upper(\"cp​f\") AS x FROM users", want: wantSafe},
+		{name: "zero width", sql: "SELECT upper(\"cp\u200bf\") AS x FROM users", want: wantSafe},
 		{name: "full width", sql: "SELECT upper(\"ｃｐｆ\") AS x FROM users", want: wantSafe},
 	})
 }

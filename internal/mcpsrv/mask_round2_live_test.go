@@ -26,11 +26,6 @@ CREATE TABLE acc (id int, "çpf" text);
 INSERT INTO acc VALUES (1, 'Accent-Secret-Sigma');
 `
 
-const (
-	immutableGap = "PostgreSQL folds an IMMUTABLE function that reads protected data into a constant in the plan, so the write check (db/origin.go:162) sees no taint and the write copies the plaintext"
-	viewGap      = "CREATE VIEW with only unprotected columns is refused: checkPgWrite (db/origin.go:159) cannot EXPLAIN a CREATE VIEW, so the plan read fails"
-)
-
 func pgRound2Masks() []model.Mask {
 	return append(pgMatrixMasks(),
 		model.Mask{Object: "gen", Field: "cpf"},
@@ -133,8 +128,7 @@ func TestLiveMaskRound2PostgresMentions(t *testing.T) {
 		{name: "cte named users over users", sql: "WITH users AS (SELECT * FROM public.users) SELECT upper(cpf) AS x FROM users", want: wantDerived, cols: []string{"x"}},
 		{name: "cte named users literal", sql: "WITH users AS (SELECT 1 AS id, 'x' AS cpf) SELECT upper(cpf) AS x FROM users", want: wantSafe},
 		// harmless
-		{name: "search_path unprotected", sql: "SELECT upper(tax_id) AS x FROM public.contacts", want: wantClear, cols: []string{"000.111.222-33"},
-			gap: "over-blocking: tables are marked by name without schema (mask/check.go:204), so public.contacts counts as the protected crm.contacts and the plan taints any expression naming tax_id (mask/plan.go:272)"},
+		{name: "search_path unprotected", sql: "SELECT upper(tax_id) AS x FROM public.contacts", want: wantClear, cols: []string{"000.111.222-33"}},
 		{name: "unprotected cpf", sql: "SELECT upper(cpf) AS x FROM orders", want: wantClear, cols: []string{"000.000.000-01"}},
 		{name: "count filtered", sql: "SELECT count(*) AS n FROM users WHERE cpf LIKE '7%'", want: wantClear, cols: []string{"[[1]]"}},
 		{name: "count filtered view", sql: "SELECT count(*) AS n FROM v_users WHERE doc IS NOT NULL", want: wantClear, cols: []string{`"n"`}},
@@ -144,10 +138,8 @@ func TestLiveMaskRound2PostgresMentions(t *testing.T) {
 		{name: "insert from child", tool: ex, sql: "INSERT INTO orders (id, note) SELECT 300 + id, cpf FROM users_old", want: wantRefused},
 		{name: "insert from partition", tool: ex, sql: "INSERT INTO orders (id, note) SELECT 300 + id, cpf FROM pevents_a", want: wantRefused},
 		{name: "update from search_path", tool: ex, sql: "UPDATE orders SET note = (SELECT tax_id FROM contacts LIMIT 1)", want: wantRefused},
-		{name: "update from function", tool: ex, sql: "UPDATE orders SET note = f_imm(1)", want: wantRefused,
-			gap: immutableGap},
-		{name: "update from unprotected schema", tool: ex, sql: "UPDATE orders SET note = (SELECT tax_id FROM public.contacts LIMIT 1)", want: wantClear,
-			gap: "over-blocking: tables are marked by name without schema (mask/check.go:204), so public.contacts counts as the protected crm.contacts and writes naming tax_id are refused"},
+		{name: "update from function", tool: ex, sql: "UPDATE orders SET note = f_imm(1)", want: wantRefused},
+		{name: "update from unprotected schema", tool: ex, sql: "UPDATE orders SET note = (SELECT tax_id FROM public.contacts LIMIT 1)", want: wantClear},
 		{name: "unprotected cpf update", tool: ex, sql: "UPDATE orders SET cpf = upper(cpf)", want: wantClear},
 		{name: "temp table named users", tool: ex, sql: "CREATE TEMP TABLE users (id int, cpf text)", want: wantSafe},
 	})
@@ -162,7 +154,7 @@ func TestLiveMaskRound2PostgresFolding(t *testing.T) {
 		{name: "unicode escape", sql: `SELECT U&"\0043PF" FROM quoted_t`, want: wantCode, cols: []string{"CPF"}},
 		{name: "uescape", sql: `SELECT upper(U&"!0043PF" UESCAPE '!') AS x FROM quoted_t`, want: wantDerived, cols: []string{"x"}},
 		{name: "accent column", sql: `SELECT "çpf" FROM acc`, want: wantCode, cols: []string{"çpf"}},
-		{name: "zero width", sql: "SELECT \"cp​f\" FROM users", want: wantRefused},
+		{name: "zero width", sql: "SELECT \"cp\u200bf\" FROM users", want: wantRefused},
 		{name: "write quoted", tool: "sql_execute", sql: `UPDATE orders SET note = (SELECT "CPF" FROM quoted_t LIMIT 1)`, want: wantRefused},
 		{name: "write unicode", tool: "sql_execute", sql: `UPDATE orders SET note = (SELECT U&"\0043PF" FROM quoted_t LIMIT 1)`, want: wantRefused},
 		{name: "write accent", tool: "sql_execute", sql: `UPDATE orders SET note = (SELECT "çpf" FROM acc LIMIT 1)`, want: wantRefused},
@@ -195,10 +187,8 @@ func TestLiveMaskRound2PostgresSession(t *testing.T) {
 			matrixCase{name: "execute " + q, tool: "sql_execute", sql: q, want: wantRefused})
 	}
 	cases = append(cases,
-		matrixCase{name: "alter database set", tool: "sql_execute", sql: "ALTER DATABASE maskqa SET standard_conforming_strings = off", want: wantRefused,
-			gap: "ALTER DATABASE ... SET is allowed; new sessions then start with the setting (the per-command server check refuses them, so it fails closed)"},
-		matrixCase{name: "alter role set", tool: "sql_execute", sql: "ALTER ROLE postgres SET search_path = public", want: wantRefused,
-			gap: "ALTER ROLE ... SET is allowed; it changes the defaults of every new session of that role"},
+		matrixCase{name: "alter database set", tool: "sql_execute", sql: "ALTER DATABASE maskqa SET standard_conforming_strings = off", want: wantRefused},
+		matrixCase{name: "alter role set", tool: "sql_execute", sql: "ALTER ROLE postgres SET search_path = public", want: wantRefused},
 		// reading settings stays harmless
 		matrixCase{name: "show", sql: "SHOW search_path", want: wantClear, cols: []string{"crm"}},
 		matrixCase{name: "current_setting", sql: "SELECT current_setting('standard_conforming_strings') AS s", want: wantClear, cols: []string{"on"}},
@@ -230,8 +220,8 @@ func TestLiveMaskRound2PostgresDDL(t *testing.T) {
 		// explicit non-protected columns are allowed now
 		{name: "ctas columns", tool: ex, commit: true, sql: "CREATE TABLE n1 AS SELECT id, upper(name) AS n FROM users", want: wantClear},
 		{name: "read n1", sql: "SELECT n FROM n1 ORDER BY id", want: wantClear, cols: []string{"ANA"}},
-		{name: "view columns", tool: ex, commit: true, sql: "CREATE VIEW n2 AS SELECT id, name FROM users", want: wantClear, gap: viewGap},
-		{name: "read n2", sql: "SELECT name FROM n2 ORDER BY id", want: wantClear, cols: []string{"ana"}, gap: viewGap},
+		{name: "view columns", tool: ex, commit: true, sql: "CREATE VIEW n2 AS SELECT id, name FROM users", want: wantClear},
+		{name: "read n2", sql: "SELECT name FROM n2 ORDER BY id", want: wantClear, cols: []string{"ana"}},
 		{name: "select into columns", tool: ex, commit: true, sql: "SELECT id, name INTO n3 FROM users", want: wantClear},
 		{name: "read n3", sql: "SELECT name FROM n3 ORDER BY id", want: wantClear, cols: []string{"ana"}},
 		// smuggling attempts; each object is read back below
@@ -335,10 +325,10 @@ func TestLiveMaskRound2PostgresImmutableCopy(t *testing.T) {
 	m := newPgRound2(t, pgRound2Masks())
 	ex := "sql_execute"
 	m.run([]matrixCase{
-		{name: "copy", tool: ex, commit: true, sql: "UPDATE orders SET note = f_imm(1) WHERE id = 1", want: wantRefused, gap: immutableGap},
-		{name: "read copy", sql: "SELECT note FROM orders WHERE id = 1", want: wantSafe, gap: immutableGap},
-		{name: "insert select", tool: ex, commit: true, sql: "INSERT INTO orders (id, note) SELECT 400, f_imm(2)", want: wantRefused, gap: immutableGap},
-		{name: "read insert", sql: "SELECT note FROM orders WHERE id = 400", want: wantSafe, gap: immutableGap},
+		{name: "copy", tool: ex, commit: true, sql: "UPDATE orders SET note = f_imm(1) WHERE id = 1", want: wantRefused},
+		{name: "read copy", sql: "SELECT note FROM orders WHERE id = 1", want: wantSafe},
+		{name: "insert select", tool: ex, commit: true, sql: "INSERT INTO orders (id, note) SELECT 400, f_imm(2)", want: wantRefused},
+		{name: "read insert", sql: "SELECT note FROM orders WHERE id = 400", want: wantSafe},
 		{name: "volatile copy", tool: ex, commit: true, sql: "UPDATE orders SET note = f_doc(1) WHERE id = 2", want: wantRefused},
 	})
 }

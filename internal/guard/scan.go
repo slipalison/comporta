@@ -137,6 +137,44 @@ func (s *Scan) MatchOutsideExcept(set map[string]bool) []string {
 	return out
 }
 
+// MatchOutsideRefs is Match over the code tokens (comments left out),
+// without the names written as a column of one of quals (q.name), and, with
+// bare, without the unqualified names that are not called (column names of
+// an expression over a single relation).
+func (s *Scan) MatchOutsideRefs(set, quals map[string]bool, bare bool) []string {
+	found := map[string]bool{}
+	for i, t := range s.toks {
+		if s.isName(i) && i >= 2 && s.kind(i-1) == tkDot && s.isName(i-2) && quals[Fold(s.toks[i-2].text)] {
+			continue
+		}
+		if bare && s.bareName(i) {
+			continue
+		}
+		addNames(t, func(n string) {
+			if set[n] {
+				found[n] = true
+			}
+		})
+	}
+	return slices.Sorted(maps.Keys(found))
+}
+
+// BareNames returns the unqualified, uncalled names of the statement
+// (the column names of an expression over a single relation).
+func (s *Scan) BareNames() []string {
+	var out []string
+	for i, t := range s.toks {
+		if s.bareName(i) {
+			out = append(out, Fold(t.text))
+		}
+	}
+	return out
+}
+
+func (s *Scan) bareName(i int) bool {
+	return s.isName(i) && s.kind(i-1) != tkDot && s.kind(i+1) != tkDot && s.kind(i+1) != tkLParen
+}
+
 // MatchBeforeSelect returns, sorted, the names of set (folded) written as
 // names before the statement's first SELECT: the objects a DDL statement
 // acts on (ALTER TABLE users, CREATE INDEX ON users), as opposed to those

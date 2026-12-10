@@ -3,6 +3,7 @@ package mask
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"regexp"
 	"strings"
 
@@ -29,9 +30,12 @@ type relation struct{ schema, name string }
 
 // plan indexes a statement's plan by the aliases its expressions use.
 type plan struct {
-	c      *Catalog
-	fields map[string]bool
-	root   *planNode
+	c *Catalog
+	// fields: the masked names that count in the plan's expressions (the
+	// statement's, and those of the relations it scans); scanned: only the
+	// latter, by schema-qualified relation.
+	fields, scanned map[string]bool
+	root            *planNode
 	// rels: alias of a scanned table → the table.
 	rels map[string]relation
 	// members: alias of an inheritance parent or partitioned table → the
@@ -75,7 +79,7 @@ func (c *Catalog) parsePlan(planJSON []byte, st *Statement) (*plan, error) {
 	if len(doc) == 0 || doc[0].Plan == nil {
 		return nil, errNoPlan
 	}
-	p := &plan{c: c, fields: st.Fields, root: doc[0].Plan, rels: map[string]relation{}, derived: map[string][]*planNode{},
+	p := &plan{c: c, fields: maps.Clone(st.Fields), root: doc[0].Plan, rels: map[string]relation{}, derived: map[string][]*planNode{},
 		members: map[string][]relation{}, subplans: map[string]*planNode{}, visited: map[*planNode]bool{}}
 	ctes := map[string]*planNode{}
 	var scans []*planNode
@@ -106,8 +110,62 @@ func (c *Catalog) parsePlan(planJSON []byte, st *Statement) (*plan, error) {
 			p.derived[strings.ToLower(n.Alias)] = []*planNode{cte}
 		}
 	}
+	p.scanned = p.scannedFields()
+	for f := range p.scanned {
+		p.fields[f] = true
+	}
 	p.markSets()
 	return p, nil
+}
+
+// bareTainted: an unqualified column of the plan's single relation is masked.
+func (p *plan) bareTainted(sc *guard.Scan, rel relation) bool {
+	for _, n := range sc.BareNames() {
+		if p.relTainted(rel, n) {
+			return true
+		}
+	}
+	return false
+}
+
+// single returns the plan's relation when it scans just one and nothing
+// else: EXPLAIN VERBOSE then prints its columns without qualifier.
+func (p *plan) single() (relation, bool) {
+	if len(p.rels) != 1 || len(p.members) > 0 || len(p.derived) > 0 {
+		return relation{}, false
+	}
+	for _, rel := range p.rels {
+		return rel, true
+	}
+	return relation{}, false
+}
+
+// aliases are the qualifiers refTainted resolves.
+func (p *plan) aliases() map[string]bool {
+	out := map[string]bool{}
+	for a := range p.rels {
+		out[a] = true
+	}
+	for a := range p.members {
+		out[a] = true
+	}
+	for a := range p.derived {
+		out[a] = true
+	}
+	return out
+}
+
+// scannedFields are the masked names of the relations the plan scans, by
+// their schema-qualified name: with only crm.contacts.tax_id masked, an
+// expression over public.contacts.tax_id reads nothing masked.
+func (p *plan) scannedFields() map[string]bool {
+	out := map[string]bool{}
+	for _, rel := range p.rels {
+		for f := range p.c.relFields(rel.schema, rel.name) {
+			out[f] = true
+		}
+	}
+	return out
 }
 
 // markSets fills setTainted, inner set operations first.
@@ -269,7 +327,14 @@ func (p *plan) exprTainted(expr string) bool {
 	if err != nil {
 		return true
 	}
-	if len(sc.Match(p.fields)) > 0 || len(sc.Match(p.c.Tainted)) > 0 || p.subplansTainted(expr) {
+	// A masked name counts anywhere (a string such as f_get('users',
+	// 'cpf'), an unknown alias) except as a column of a relation the plan
+	// shows: that one is decided below by its schema-qualified relation.
+	single, isSingle := p.single()
+	if len(sc.MatchOutsideRefs(p.fields, p.aliases(), isSingle)) > 0 || len(sc.Match(p.c.Tainted)) > 0 || p.subplansTainted(expr) {
+		return true
+	}
+	if isSingle && p.bareTainted(sc, single) {
 		return true
 	}
 	for _, fn := range sc.Calls() {
@@ -322,7 +387,7 @@ func (p *plan) membersTainted(r guard.Ref) bool {
 // relTainted decides a column (or * for the whole row) of a scanned table.
 func (p *plan) relTainted(rel relation, column string) bool {
 	if column == "*" {
-		return p.c.Marked[key(rel.name)]
+		return len(p.c.relFields(rel.schema, rel.name)) > 0 || p.c.Tainted[key(rel.name)]
 	}
 	return p.c.Policy.Match(rel.schema, rel.name, column) || p.c.Tainted[key(rel.name)]
 }
@@ -358,6 +423,21 @@ func (p *plan) nodeTainted(n *planNode) bool {
 // bareColumn matches an output that is just a column ("cpf", "u.cpf"):
 // scans list them for the columns they pass up, used or not.
 var bareColumn = regexp.MustCompile(`^(("[^"]+"|[\w$]+)\.)?("[^"]+"|[\w$]+)$`)
+
+// PlanMentionsMasked reports whether a relation the plan scans masks one of
+// the masked names the statement mentions (see PlanDecidesMentions).
+func (c *Catalog) PlanMentionsMasked(planJSON []byte, st *Statement) (bool, error) {
+	p, err := c.parsePlan(planJSON, st)
+	if err != nil {
+		return false, err
+	}
+	for _, m := range st.Mentions {
+		if p.scanned[m] {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 
 // PlanWriteTaint reports whether a write's plan computes something from
 // masked data (a whole row of a marked object, an expression over a masked
