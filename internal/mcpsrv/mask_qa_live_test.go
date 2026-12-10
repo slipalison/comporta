@@ -83,8 +83,8 @@ type qaLive struct {
 	pool    *sql.DB
 	conn    model.Connection
 	secrets []string
-	// codes are the codes of the values stored in the masked columns (see
-	// learnCodes); nil until learned.
+	// codes are the codes of the values stored in the masked columns, as
+	// the conformance tests learn them; nil until learned.
 	codes map[string]bool
 }
 
@@ -138,24 +138,6 @@ func (l *qaLive) setupT(t *testing.T, stmts ...string) {
 
 // qaCodeRe matches a code of a value read straight from a masked column.
 var qaCodeRe = regexp.MustCompile(`masked:[0-9a-f]{12}`)
-
-// learnCodes records the codes of the values stored in the masked columns,
-// read straight from them by queries. From then on, any other code in a
-// response is the code of a value the statement chose or computed: a
-// chosen-plaintext oracle, since codes are only for stored values.
-func (l *qaLive) learnCodes(t *testing.T, queries ...string) {
-	t.Helper()
-	codes := map[string]bool{}
-	for _, q := range queries {
-		out, isErr := callTool(t, l.session, "sql_query", map[string]any{"connection": l.conn.Name, "sql": q})
-		failIf(t, isErr, "%s: %s", q, out)
-		for _, c := range qaCodeRe.FindAllString(out, -1) {
-			codes[c] = true
-		}
-	}
-	failIf(t, len(codes) == 0, "no codes in %v", queries)
-	l.codes = codes
-}
 
 // foreignCode returns a code in out that is not the code of a stored value.
 func (l *qaLive) foreignCode(out string) string {
