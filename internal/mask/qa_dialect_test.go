@@ -178,7 +178,7 @@ func TestQAOriginDialect(t *testing.T) {
 		{model.SQLServer, "INSERT INTO orders (id, note) SELECT id, doc FROM f_users()", "f_users", ""},
 		{model.SQLServer, "UPDATE orders SET note = dbo.f_cpf(user_id)", "f_cpf", ""},
 		{model.SQLServer, "UPDATE orders SET note = (SELECT TOP 1 ｃｐｆ FROM users)", "cannot name masked columns", ""},
-		{model.SQLServer, "UPDATE orders SET note = (SELECT TOP 1 [çp​f] FROM users)", "cannot name masked columns", ""},
+		{model.SQLServer, "UPDATE orders SET note = (SELECT TOP 1 [çp\u200bf] FROM users)", "cannot name masked columns", ""},
 		// What must keep working.
 		{model.SQLServer, "UPDATE orders SET note = (SELECT TOP 1 name FROM users)", "", ""},
 		{model.SQLServer, "SELECT id, name INTO #tmp FROM users", "", ""},

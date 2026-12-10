@@ -11,6 +11,16 @@ import (
 	"github.com/slipalison/comporta/internal/model"
 )
 
+// Keywords the scanner looks for in several places.
+const (
+	kwSelect  = "SELECT"
+	kwInto    = "INTO"
+	kwReplace = "REPLACE"
+	kwTable   = "TABLE"
+	kwValues  = "VALUES"
+	kwExcept  = "EXCEPT"
+)
+
 // Scan is what the column-masking policy needs to know about one statement.
 // It reuses the classifier's lexer, so a region the database reads as code is
 // also code here.
@@ -82,7 +92,7 @@ func ScanSQL(dbType model.DBType, query string) (*Scan, error) {
 func (s *Scan) exceptLists() []int {
 	var out []int
 	for i, t := range s.toks {
-		if t.kind != tkStar || s.word(i+1) != "EXCEPT" {
+		if t.kind != tkStar || s.word(i+1) != kwExcept {
 			continue
 		}
 		j := i + 2
@@ -91,24 +101,28 @@ func (s *Scan) exceptLists() []int {
 		}
 		if s.isName(j) {
 			out = append(out, j)
-			continue
-		}
-		var names []int
-		for k := j + 1; s.kind(j) == tkLParen && k < len(s.toks); k += 2 {
-			if !s.isName(k) {
-				break
-			}
-			names = append(names, k)
-			if s.kind(k+1) == tkRParen {
-				out = append(out, names...)
-				break
-			}
-			if s.kind(k+1) != tkComma {
-				break
-			}
+		} else if s.kind(j) == tkLParen {
+			out = append(out, s.nameList(j+1)...)
 		}
 	}
 	return out
+}
+
+// nameList returns the indexes of a list of plain names "a, b)" starting at
+// i, or nil when anything else is in it.
+func (s *Scan) nameList(i int) []int {
+	var names []int
+	for k := i; s.isName(k); k += 2 {
+		names = append(names, k)
+		switch s.kind(k + 1) {
+		case tkRParen:
+			return names
+		case tkComma:
+		default:
+			return nil
+		}
+	}
+	return nil
 }
 
 // MatchOutsideExcept is Match without the names that appear only in
@@ -130,7 +144,7 @@ func (s *Scan) MatchOutsideExcept(set map[string]bool) []string {
 func (s *Scan) MatchBeforeSelect(set map[string]bool) []string {
 	found := map[string]bool{}
 	for i, t := range s.toks {
-		if t.kind == tkWord && t.text == "SELECT" {
+		if t.kind == tkWord && t.text == kwSelect {
 			break
 		}
 		if n := Fold(t.text); s.isName(i) && set[n] {
@@ -302,8 +316,8 @@ func (s *Scan) plainArg(i int) string {
 
 // Words that may sit between INSERT (or REPLACE) and its target.
 var insertNoise = map[string]bool{
-	"INTO": true, "TABLE": true, "OVERWRITE": true, "IGNORE": true, "LOW_PRIORITY": true, "DELAYED": true,
-	"HIGH_PRIORITY": true, "OR": true, "REPLACE": true, "ROLLBACK": true, "ABORT": true, "FAIL": true,
+	kwInto: true, kwTable: true, "OVERWRITE": true, "IGNORE": true, "LOW_PRIORITY": true, "DELAYED": true,
+	"HIGH_PRIORITY": true, "OR": true, kwReplace: true, "ROLLBACK": true, "ABORT": true, "FAIL": true,
 }
 
 // PositionalInserts returns the targets (as written, possibly qualified) of
@@ -313,7 +327,7 @@ var insertNoise = map[string]bool{
 func (s *Scan) PositionalInserts() []string {
 	var out []string
 	for i, t := range s.toks {
-		if t.kind != tkWord || (t.text != "INSERT" && !(t.text == "REPLACE" && s.word(i+1) == "INTO")) {
+		if t.kind != tkWord || (t.text != "INSERT" && (t.text != kwReplace || s.word(i+1) != kwInto)) {
 			continue
 		}
 		j := i + 1
@@ -332,7 +346,7 @@ func (s *Scan) PositionalInserts() []string {
 // MERGE's.
 func (s *Scan) positionalTarget(j int) (string, bool) {
 	switch {
-	case s.word(j) == "VALUES" || s.word(j) == "DEFAULT":
+	case s.word(j) == kwValues || s.word(j) == "DEFAULT":
 		return s.mergeTarget(), true
 	case s.kind(j) == tkLParen:
 		return "", false
@@ -354,14 +368,14 @@ func (s *Scan) positionalTarget(j int) (string, bool) {
 	}
 	// INSERT INTO t (SELECT ...) is a query in parentheses, not a list.
 	w := s.word(j + 1)
-	return target, w == "SELECT" || w == "WITH" || w == "VALUES" || w == "TABLE"
+	return target, w == kwSelect || w == "WITH" || w == kwValues || w == kwTable
 }
 
 func (s *Scan) mergeTarget() string {
 	for i, t := range s.toks {
 		if t.kind == tkWord && t.text == "MERGE" {
 			j := i + 1
-			if s.word(j) == "INTO" {
+			if s.word(j) == kwInto {
 				j++
 			}
 			start := j
@@ -517,18 +531,18 @@ func (s *Scan) isCountStar(i int) bool {
 }
 
 // Keywords after which a * is a select-list star.
-var starBefore = map[string]bool{"SELECT": true, "DISTINCT": true, "ALL": true, "RETURNING": true, "OUTPUT": true}
+var starBefore = map[string]bool{kwSelect: true, "DISTINCT": true, "ALL": true, "RETURNING": true, "OUTPUT": true}
 
 // Star modifiers (ClickHouse * APPLY/EXCEPT/REPLACE, DuckDB-style EXCLUDE,
 // RENAME, LIKE): they change which columns a star returns or what they hold.
 var starModifiers = map[string]bool{
-	"APPLY": true, "EXCEPT": true, "REPLACE": true, "EXCLUDE": true, "RENAME": true, "LIKE": true, "ILIKE": true,
+	"APPLY": true, kwExcept: true, kwReplace: true, "EXCLUDE": true, "RENAME": true, "LIKE": true, "ILIKE": true,
 }
 
 // Keywords that can follow a select-list star but never a multiplication
 // (besides the star modifiers).
 var starAfter = map[string]bool{
-	"FROM": true, "INTO": true, "FOR": true, "WHERE": true, "UNION": true,
+	"FROM": true, kwInto: true, "FOR": true, "WHERE": true, "UNION": true,
 	"INTERSECT": true, "MINUS": true, "ORDER": true, "GROUP": true, "LIMIT": true, "FETCH": true,
 	"OFFSET": true, "WINDOW": true, "HAVING": true, "SETTINGS": true, "FORMAT": true,
 }
@@ -565,8 +579,8 @@ func starModifier(next string) string {
 // statement.
 var tableAfter = map[string]bool{
 	"CREATE": true, "TEMPORARY": true, "TEMP": true, "UNLOGGED": true, "GLOBAL": true, "LOCAL": true,
-	"FOREIGN": true, "EXTERNAL": true, "REPLACE": true, "ALTER": true, "DROP": true, "TRUNCATE": true,
-	"LOCK": true, "INTO": true, "RENAME": true, "ANALYZE": true, "OPTIMIZE": true, "CHECK": true,
+	"FOREIGN": true, "EXTERNAL": true, kwReplace: true, "ALTER": true, "DROP": true, "TRUNCATE": true,
+	"LOCK": true, kwInto: true, "RENAME": true, "ANALYZE": true, "OPTIMIZE": true, "CHECK": true,
 	"REPAIR": true, "FLUSH": true, "SHOW": true, "ON": true, "ATTACH": true, "DETACH": true,
 	"EXISTS": true, "CHECKSUM": true, "DESCRIBE": true, "DESC": true, "UNDROP": true,
 }
@@ -575,7 +589,7 @@ var tableAfter = map[string]bool{
 // (TABLE users, also after UNION, inside a subquery or after INSERT INTO t).
 // Any TABLE that is not plainly DDL counts: a false match only refuses more.
 func (s *Scan) isTableStatement(i int) bool {
-	if s.toks[i].text != "TABLE" || s.kind(i+1) == tkLParen || s.kind(i-1) == tkDot {
+	if s.toks[i].text != kwTable || s.kind(i+1) == tkLParen || s.kind(i-1) == tkDot {
 		return false
 	}
 	return s.kind(i-1) != tkWord || !tableAfter[s.toks[i-1].text]
@@ -590,7 +604,7 @@ func (s *Scan) Compound() []string {
 			continue
 		}
 		switch t.text {
-		case "UNION", "INTERSECT", "EXCEPT", "MINUS":
+		case "UNION", "INTERSECT", kwExcept, "MINUS":
 			if !slices.Contains(out, t.text) {
 				out = append(out, t.text)
 			}
@@ -644,7 +658,7 @@ func (s *Scan) Refs() []Ref {
 // followed by a column list.
 var notAlias = map[string]bool{
 	"WHERE": true, "ON": true, "USING": true, "AND": true, "OR": true, "NOT": true, "IN": true,
-	"EXISTS": true, "VALUES": true, "SELECT": true, "SET": true, "WITH": true, "LATERAL": true,
+	"EXISTS": true, kwValues: true, kwSelect: true, "SET": true, "WITH": true, "LATERAL": true,
 	"RETURNING": true, "TABLESAMPLE": true, "SYSTEM": true, "BERNOULLI": true, "JOIN": true,
 	"FROM": true, "AS": true, "DEFAULT": true, "OVERRIDING": true, "PARTITION": true,
 }

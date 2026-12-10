@@ -78,23 +78,30 @@ func (s *session) readGenerated(q string) ([]mask.Generated, error) {
 func (s *session) sqliteGenerated(pol *mask.Policy) ([]mask.Generated, error) {
 	var out []mask.Generated
 	for table := range pol.Tables() {
-		rows, err := s.conn.QueryContext(s.ctx, sqliteGeneratedQuery, table)
+		cols, err := s.sqliteGeneratedOf(table)
 		if err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			g := mask.Generated{Table: table}
-			if err := rows.Scan(&g.Column); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			out = append(out, g)
-		}
-		err = rows.Err()
-		_ = rows.Close()
-		if err != nil {
-			return nil, err
+		for _, c := range cols {
+			out = append(out, mask.Generated{Table: table, Column: c})
 		}
 	}
 	return out, nil
+}
+
+func (s *session) sqliteGeneratedOf(table string) ([]string, error) {
+	rows, err := s.conn.QueryContext(s.ctx, sqliteGeneratedQuery, table)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }

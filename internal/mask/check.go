@@ -61,6 +61,8 @@ var deniedVerbs = map[string]bool{
 // (MySQL's sql_mode NO_BACKSLASH_ESCAPES, PostgreSQL's
 // standard_conforming_strings, SQL Server's QUOTED_IDENTIFIER), which
 // would hide part of it from the gateway.
+const verbAlter = "ALTER"
+
 var sessionVerbs = map[string]bool{"SET": true, "RESET": true, "USE": true, "DISCARD": true, "SETUSER": true, "REVERT": true}
 
 // Functions that change session settings.
@@ -108,7 +110,7 @@ var routineObjects = map[string]bool{
 // DEFINER = x, CREATE OR ALTER, CREATE TEMP), so that a column named like
 // one further on does not count.
 func routineDDL(sc *guard.Scan) string {
-	if v := sc.Verb(); v != "CREATE" && v != "ALTER" && v != "REPLACE" {
+	if v := sc.Verb(); v != "CREATE" && v != verbAlter && v != "REPLACE" {
 		return ""
 	}
 	words := sc.Words()
@@ -299,7 +301,7 @@ func (c *Catalog) checkDenied(st *Statement) error {
 func (c *Catalog) checkSession(st *Statement) error {
 	sc := st.Scan
 	v := sc.Verb()
-	if !sessionVerbs[v] && (v != "ALTER" || sc.Word(1) != "SESSION") {
+	if !sessionVerbs[v] && (v != verbAlter || sc.Word(1) != "SESSION") {
 		for _, fn := range sc.Calls() {
 			if matchAny(sessionCalls[c.DB], fn) {
 				return refuse("%s() is not available on a connection with masked columns: session settings outlive the call on a pooled connection and can change how later statements are read.", fn)
@@ -307,8 +309,8 @@ func (c *Catalog) checkSession(st *Statement) error {
 		}
 		return nil
 	}
-	if v == "ALTER" {
-		v = "ALTER SESSION"
+	if v == verbAlter {
+		v = verbAlter + " SESSION"
 	}
 	return refuse("%s is not available on a connection with masked columns: session settings outlive the call on a pooled connection and can change how later statements are read. Write the query without it.", v)
 }

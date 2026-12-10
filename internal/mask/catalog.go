@@ -183,7 +183,7 @@ func BuildCatalog(dbType model.DBType, pol *Policy, objs []Object) *Catalog {
 			sc, err := guard.ScanSQL(dbType, o.Definition)
 			// An object that reads another database (or a synonym of one)
 			// cannot be seen through: it is treated as unreadable.
-			if err == nil && sc.RemoteName() == "" && !(o.Kind == KindSynonym && strings.Contains(o.Definition, "@")) {
+			if err == nil && sc.RemoteName() == "" && (o.Kind != KindSynonym || !strings.Contains(o.Definition, "@")) {
 				scans[i] = sc
 			}
 		}

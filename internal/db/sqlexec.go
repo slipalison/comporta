@@ -187,6 +187,18 @@ func execute(ctx context.Context, q querier, req SQLRequest) (*Result, error) {
 	return &Result{RowsAffected: &n}, nil
 }
 
+// addRow converts a scanned row into JSON values and appends it, keeping
+// the uncut value of cells that were truncated when keepFull is set.
+func (res *Result) addRow(vals []any, types []*sql.ColumnType, keepFull bool) {
+	for i, v := range vals {
+		vals[i] = jsonValue(v, types[i].DatabaseTypeName())
+		if keepFull && cut(vals[i]) {
+			res.keepFull(len(res.Rows), i, cellValue(v, types[i].DatabaseTypeName(), 0))
+		}
+	}
+	res.Rows = append(res.Rows, vals)
+}
+
 func collect(rows *sql.Rows, maxRows int, keepFull bool) (*Result, error) {
 	defer func() { _ = rows.Close() }()
 	types, err := rows.ColumnTypes()
@@ -210,13 +222,7 @@ func collect(rows *sql.Rows, maxRows int, keepFull bool) (*Result, error) {
 		if err := rows.Scan(ptrs...); err != nil {
 			return nil, err
 		}
-		for i, v := range vals {
-			vals[i] = jsonValue(v, types[i].DatabaseTypeName())
-			if keepFull && cut(vals[i]) {
-				res.keepFull(len(res.Rows), i, cellValue(v, types[i].DatabaseTypeName(), 0))
-			}
-		}
-		res.Rows = append(res.Rows, vals)
+		res.addRow(vals, types, keepFull)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

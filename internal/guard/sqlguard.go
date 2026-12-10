@@ -450,49 +450,55 @@ var simpleEscapes = map[model.DBType]map[byte]byte{
 	model.Postgres:   {'b': 8, 'f': 12, 'n': '\n', 'r': '\r', 't': '\t'},
 }
 
+// escapeForm is a numeric escape: an optional lead letter, then min to max
+// digits in base.
+type escapeForm struct {
+	lead           byte
+	base, min, max int
+}
+
+var numericEscapes = map[model.DBType][]escapeForm{
+	model.ClickHouse: {{'x', 16, 2, 2}},
+	model.Postgres:   {{'x', 16, 1, 2}, {'u', 16, 4, 4}, {'U', 16, 8, 8}, {0, 8, 1, 3}},
+}
+
 // numericEscape decodes the escape after a backslash at the start of s when
 // it is numeric (ClickHouse \xHH; PostgreSQL \xH[H], \ooo, \uXXXX,
 // \UXXXXXXXX) and returns how many bytes it used, or 0.
 func (l lexer) numericEscape(s string, b *strings.Builder) int {
-	type form struct {
-		lead      byte
-		base, min int
-		max       int
-	}
-	var forms []form
-	switch l.db {
-	case model.ClickHouse:
-		forms = []form{{'x', 16, 2, 2}}
-	case model.Postgres:
-		forms = []form{{'x', 16, 1, 2}, {'u', 16, 4, 4}, {'U', 16, 8, 8}, {0, 8, 1, 3}}
-	}
-	for _, f := range forms {
-		start := 0
-		if f.lead != 0 {
-			if s[0] != f.lead {
-				continue
-			}
-			start = 1
+	for _, f := range numericEscapes[l.db] {
+		if n := f.decode(s, b); n > 0 {
+			return n
 		}
-		end := start
-		for end < len(s) && end-start < f.max && digitIn(s[end], f.base) {
-			end++
-		}
-		if end-start < f.min {
-			continue
-		}
-		v, err := strconv.ParseUint(s[start:end], f.base, 32)
-		if err != nil {
-			continue
-		}
-		if f.lead == 'u' || f.lead == 'U' {
-			b.WriteRune(rune(v)) // #nosec G115 -- at most 8 hex digits; invalid runes become U+FFFD
-		} else {
-			b.WriteByte(byte(v)) // #nosec G115 -- at most two hex or three octal digits
-		}
-		return end
 	}
 	return 0
+}
+
+func (f escapeForm) decode(s string, b *strings.Builder) int {
+	start := 0
+	if f.lead != 0 {
+		if s[0] != f.lead {
+			return 0
+		}
+		start = 1
+	}
+	end := start
+	for end < len(s) && end-start < f.max && digitIn(s[end], f.base) {
+		end++
+	}
+	if end-start < f.min {
+		return 0
+	}
+	v, err := strconv.ParseUint(s[start:end], f.base, 32)
+	switch {
+	case err != nil:
+		return 0
+	case f.lead == 'u' || f.lead == 'U':
+		b.WriteRune(rune(v)) // #nosec G115 -- at most 8 hex digits; invalid runes become U+FFFD
+	default:
+		b.WriteByte(byte(v)) // #nosec G115 -- at most two hex or three octal digits
+	}
+	return end
 }
 
 func digitIn(c byte, base int) bool {
