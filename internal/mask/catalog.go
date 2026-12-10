@@ -62,6 +62,22 @@ type Catalog struct {
 	// could not be read.
 	holders        map[string]map[string]bool
 	holdersUnknown bool
+	// routines: the marked routines, and synonyms of them.
+	routines map[string]bool
+}
+
+func (c *Catalog) markRoutines(objs []Object) {
+	c.routines = map[string]bool{}
+	for _, o := range objs {
+		if o.Kind == KindRoutine && c.Marked[key(o.Name)] {
+			c.routines[key(o.Name)] = true
+		}
+	}
+	for _, o := range objs {
+		if _, target := splitObject(o.Definition); o.Kind == KindSynonym && c.routines[target] {
+			c.routines[key(o.Name)] = true
+		}
+	}
 }
 
 // FieldNames lists the masked names objects carry, sorted.
@@ -138,6 +154,7 @@ func BuildCatalog(dbType model.DBType, pol *Policy, objs []Object) *Catalog {
 		return c.Marked[key(objs[i].Name)] && c.taints(objs[i], scans[i])
 	}, c.Tainted)
 	c.materializedTargets(objs, scans)
+	c.markRoutines(objs)
 	for i, o := range objs {
 		if o.Kind == KindView && scans[i] != nil && c.Marked[key(o.Name)] && !c.Tainted[key(o.Name)] {
 			c.Views = append(c.Views, o)

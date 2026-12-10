@@ -178,10 +178,8 @@ func TestQAOriginDialect(t *testing.T) {
 		{model.SQLServer, "UPDATE orders SET note = (SELECT TOP 1 cpf /* a /* b */ c */ FROM users)", "cannot name masked columns", ""},
 		{model.SQLServer, "UPDATE orders SET note = (SELECT TOP 1 x FROM (SELECT * FROM users) s(a, b, x, d))", "with *", ""},
 		{model.SQLServer, "INSERT INTO orders (id, note) SELECT id, (SELECT u.* FOR JSON PATH) FROM users u", "with *", ""},
-		{model.SQLServer, "INSERT INTO orders (id, note) SELECT id, doc FROM f_users()", "f_users",
-			"a write may read a routine that returns cpf under another name (inline/multi-statement TVF): nothing refuses it"},
-		{model.SQLServer, "UPDATE orders SET note = dbo.f_cpf(user_id)", "f_cpf",
-			"a write may call a scalar function that returns cpf: nothing refuses it"},
+		{model.SQLServer, "INSERT INTO orders (id, note) SELECT id, doc FROM f_users()", "f_users", ""},
+		{model.SQLServer, "UPDATE orders SET note = dbo.f_cpf(user_id)", "f_cpf", ""},
 		{model.SQLServer, "UPDATE orders SET note = (SELECT TOP 1 ｃｐｆ FROM users)", "cannot name masked columns", ""},
 		{model.SQLServer, "UPDATE orders SET note = (SELECT TOP 1 [çp​f] FROM users)", "cannot name masked columns", ""},
 		// What must keep working.

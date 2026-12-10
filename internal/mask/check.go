@@ -369,6 +369,9 @@ func (c *Catalog) checkWrite(an guard.Analysis, st *Statement) error {
 	if len(st.Cites) == 0 {
 		return nil
 	}
+	if r := st.Scan.Match(c.routines); len(r) > 0 && c.DB != model.Postgres {
+		return refuse("a write that reads %s, a routine that returns masked data, could store it where it is no longer masked, and %s does not show what a routine returns. Read the tables directly, without the masked columns.", list(r), c.DB.Info().Label)
+	}
 	if slices.Contains(an.Ops, model.OpDDL) {
 		return refuse("DDL that names %s is not allowed: it has masked columns (or reads them), and DDL could copy or expose them.", list(st.Cites))
 	}
