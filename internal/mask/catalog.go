@@ -3,7 +3,6 @@ package mask
 import (
 	"maps"
 	"slices"
-	"strings"
 
 	"github.com/slipalison/comporta/internal/guard"
 	"github.com/slipalison/comporta/internal/model"
@@ -147,7 +146,7 @@ func BuildCatalog(dbType model.DBType, pol *Policy, objs []Object) *Catalog {
 	return c
 }
 
-func key(name string) string { return strings.ToLower(name) }
+func key(name string) string { return guard.Fold(name) }
 
 // fixedPoint adds to set the objects for which in(i) holds, until nothing
 // changes (definitions can depend on each other in any order).

@@ -183,8 +183,8 @@ func TestQAOriginDialect(t *testing.T) {
 			"a write may read a routine that returns cpf under another name (inline/multi-statement TVF): nothing refuses it"},
 		{model.SQLServer, "UPDATE orders SET note = dbo.f_cpf(user_id)", "f_cpf",
 			"a write may call a scalar function that returns cpf: nothing refuses it"},
-		{model.SQLServer, "UPDATE orders SET note = (SELECT TOP 1 ｃｐｆ FROM users)", "cannot name masked columns",
-			"SQL Server resolves the full-width ｃｐｆ to cpf (width-insensitive collations); the scanner does not fold width"},
+		{model.SQLServer, "UPDATE orders SET note = (SELECT TOP 1 ｃｐｆ FROM users)", "cannot name masked columns", ""},
+		{model.SQLServer, "UPDATE orders SET note = (SELECT TOP 1 [çp​f] FROM users)", "cannot name masked columns", ""},
 		// What must keep working.
 		{model.SQLServer, "UPDATE orders SET note = (SELECT TOP 1 name FROM users)", "", ""},
 		{model.SQLServer, "SELECT id, name INTO #tmp FROM users", "",
@@ -210,7 +210,6 @@ func TestQAFullWidthMention(t *testing.T) {
 	c := qaOriginCatalog()
 	_, sc := scanOf(t, model.SQLServer, "SELECT REVERSE(ｃｐｆ) AS r FROM users")
 	st := c.Analyze(sc)
-	skipGap(t, "the scanner does not fold full-width letters, so REVERSE(ｃｐｆ) is not a mention and comes back in clear on SQL Server")
 	if d := c.Decide(st, origins("r")); !d.Masked[0] {
 		t.Errorf("REVERSE(ｃｐｆ) not masked (mentions %v)", st.Mentions)
 	}

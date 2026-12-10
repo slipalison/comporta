@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/slipalison/comporta/internal/guard"
 	"github.com/slipalison/comporta/internal/mask"
 	"github.com/slipalison/comporta/internal/model"
 )
@@ -314,7 +315,7 @@ func pgInherited(ctx context.Context, conn *sql.Conn, pol *mask.Policy) ([]mask.
 	var out []mask.Rule
 	for _, r := range pol.Rules() {
 		for _, rel := range inheritanceTree(edges, r) {
-			out = append(out, mask.Rule{Schema: strings.ToLower(rel.schema), Table: strings.ToLower(rel.name), Field: r.Field})
+			out = append(out, mask.Rule{Schema: guard.Fold(rel.schema), Table: guard.Fold(rel.name), Field: r.Field})
 		}
 	}
 	return out, nil
@@ -332,7 +333,7 @@ func inheritanceTree(edges []pgEdge, r mask.Rule) []relRef {
 	seen := map[relRef]bool{}
 	var queue []relRef
 	for x := range next {
-		if strings.EqualFold(x.name, r.Table) && (r.Schema == "" || strings.EqualFold(x.schema, r.Schema)) {
+		if guard.Fold(x.name) == r.Table && (r.Schema == "" || guard.Fold(x.schema) == r.Schema) {
 			seen[x] = true
 			queue = append(queue, x)
 		}
@@ -378,7 +379,7 @@ var errViewCycle = errors.New("views depend on each other in a cycle")
 // view derives one view, after the views its columns come from (PostgreSQL
 // reports a view over a view as the inner view's column).
 func (d *deriver) view(v mask.Object) ([]mask.Rule, error) {
-	k := strings.ToLower(v.Name)
+	k := guard.Fold(v.Name)
 	if r, ok := d.done[k]; ok {
 		return r, nil
 	}
@@ -398,7 +399,7 @@ func (d *deriver) view(v mask.Object) ([]mask.Rule, error) {
 			return nil, err
 		}
 		if masked {
-			out = append(out, mask.Rule{Schema: strings.ToLower(v.Schema), Table: k, Field: strings.ToLower(o.Name)})
+			out = append(out, mask.Rule{Schema: guard.Fold(v.Schema), Table: k, Field: guard.Fold(o.Name)})
 		}
 	}
 	d.done[k] = out
@@ -425,7 +426,7 @@ func (d *deriver) originMasked(o mask.Origin) (bool, error) {
 	if !o.Known {
 		return true, nil
 	}
-	t := strings.ToLower(o.Table)
+	t := guard.Fold(o.Table)
 	if o.WholeRow || d.cat.Tainted[t] || d.cat.Policy.Match(o.Schema, o.Table, o.Column) {
 		return true, nil
 	}
@@ -438,7 +439,7 @@ func (d *deriver) originMasked(o mask.Origin) (bool, error) {
 		return false, err
 	}
 	for _, r := range rules {
-		if r.Field == strings.ToLower(o.Column) {
+		if r.Field == guard.Fold(o.Column) {
 			return true, nil
 		}
 	}
@@ -449,7 +450,7 @@ func (d *deriver) viewByName(name string) (mask.Object, bool) {
 	if d.views == nil {
 		d.views = map[string]mask.Object{}
 		for _, v := range d.cat.Views {
-			d.views[strings.ToLower(v.Name)] = v
+			d.views[guard.Fold(v.Name)] = v
 		}
 	}
 	v, ok := d.views[name]

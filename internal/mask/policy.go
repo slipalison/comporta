@@ -42,6 +42,7 @@ func Compile(masks []model.Mask) *Policy {
 func newPolicy(rules []Rule) *Policy {
 	p := &Policy{rules: map[string][]Rule{}, fields: map[string]bool{}, tables: map[string]bool{}}
 	for _, r := range rules {
+		r = Rule{Schema: key(r.Schema), Table: key(r.Table), Field: key(r.Field)}
 		if slices.Contains(p.rules[r.Table], r) {
 			continue
 		}
@@ -71,7 +72,7 @@ func unquote(s string) string {
 			s = s[1 : len(s)-1]
 		}
 	}
-	return strings.ToLower(strings.TrimSpace(s))
+	return key(strings.TrimSpace(s))
 }
 
 // Match reports whether schema.table.field is masked. An unknown schema ("")
@@ -80,8 +81,8 @@ func (p *Policy) Match(schema, table, field string) bool {
 	if p == nil {
 		return false
 	}
-	schema, field = strings.ToLower(schema), strings.ToLower(field)
-	for _, r := range p.rules[strings.ToLower(table)] {
+	schema, field = key(schema), key(field)
+	for _, r := range p.rules[key(table)] {
 		if r.Field == field && (r.Schema == "" || schema == "" || r.Schema == schema) {
 			return true
 		}
@@ -95,9 +96,9 @@ func (p *Policy) TableRules(schema, table string) []Rule {
 	if p == nil {
 		return nil
 	}
-	schema = strings.ToLower(schema)
+	schema = key(schema)
 	var out []Rule
-	for _, r := range p.rules[strings.ToLower(table)] {
+	for _, r := range p.rules[key(table)] {
 		if r.Schema == "" || schema == "" || r.Schema == schema {
 			out = append(out, r)
 		}

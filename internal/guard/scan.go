@@ -126,9 +126,9 @@ func unescapeUnicode(s string, esc byte) string {
 func (s *Scan) addNames(t token) {
 	switch t.kind {
 	case tkWord:
-		s.names[strings.ToLower(t.text)] = true
+		s.names[Fold(t.text)] = true
 	case tkString, tkIdent, tkComment:
-		if whole := strings.ToLower(strings.TrimSpace(t.text)); whole != "" && utf8.RuneCountInString(whole) <= 256 {
+		if whole := Fold(strings.TrimSpace(t.text)); whole != "" && utf8.RuneCountInString(whole) <= 256 {
 			s.names[whole] = true
 		}
 		for _, w := range literalWords(t.text) {
@@ -139,7 +139,7 @@ func (s *Scan) addNames(t token) {
 
 // literalWords splits text into lower-case identifier-like words.
 func literalWords(text string) []string {
-	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+	return strings.FieldsFunc(Fold(text), func(r rune) bool {
 		return r != '_' && r != '$' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
 	})
 }
@@ -167,7 +167,7 @@ func (s *Scan) Match(set map[string]bool) []string {
 func (s *Scan) Calls() []string {
 	var out []string
 	for _, i := range s.callIndexes() {
-		out = append(out, strings.ToLower(s.toks[i].text))
+		out = append(out, Fold(s.toks[i].text))
 	}
 	return out
 }
@@ -184,7 +184,7 @@ type Call struct {
 func (s *Scan) CallArgs() []Call {
 	var out []Call
 	for _, fn := range s.callIndexes() {
-		out = append(out, Call{Func: strings.ToLower(s.toks[fn].text), Name: s.plainArg(fn + 2)})
+		out = append(out, Call{Func: Fold(s.toks[fn].text), Name: s.plainArg(fn + 2)})
 	}
 	return out
 }
@@ -497,10 +497,10 @@ func (s *Scan) Refs() []Ref {
 		}
 		switch n := s.kind(i + 1); n {
 		case tkWord, tkIdent:
-			out = append(out, Ref{Qualifier: strings.ToLower(q.text), Name: strings.ToLower(s.toks[i+1].text),
+			out = append(out, Ref{Qualifier: Fold(q.text), Name: Fold(s.toks[i+1].text),
 				Call: s.kind(i+2) == tkLParen})
 		case tkStar:
-			out = append(out, Ref{Qualifier: strings.ToLower(q.text), Name: "*"})
+			out = append(out, Ref{Qualifier: Fold(q.text), Name: "*"})
 		}
 	}
 	return out
@@ -521,7 +521,7 @@ var notAlias = map[string]bool{
 // columns could come out under other names.
 func (s *Scan) AliasColumnList(objects map[string]bool) bool {
 	for i, t := range s.toks {
-		if (t.kind != tkWord && t.kind != tkIdent) || !objects[strings.ToLower(t.text)] {
+		if (t.kind != tkWord && t.kind != tkIdent) || !objects[Fold(t.text)] {
 			continue
 		}
 		j := i + 1
@@ -549,7 +549,7 @@ func (s *Scan) MaterializedTarget() string {
 		name := ""
 		for j := i + 1; s.kind(j) == tkWord || s.kind(j) == tkIdent || s.kind(j) == tkDot; j++ {
 			if s.kind(j) != tkDot {
-				name = strings.ToLower(s.toks[j].text)
+				name = Fold(s.toks[j].text)
 			}
 		}
 		return name
