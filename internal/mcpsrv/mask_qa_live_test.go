@@ -1,6 +1,7 @@
 package mcpsrv
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -67,6 +69,9 @@ type qaCase struct {
 	// after: a read run right after the statement (a write that may have
 	// copied masked values); its response is checked for leaks too.
 	after string
+	// cleanup: statements run straight on the pool after the case (undo a
+	// write that should have been refused).
+	cleanup []string
 	// gap: known gap, the case is skipped with this reason (set
 	// COMPORTA_QA_RUN_GAPS=1 to run it anyway).
 	gap string
@@ -78,7 +83,14 @@ type qaLive struct {
 	pool    *sql.DB
 	conn    model.Connection
 	secrets []string
+	// codes are the codes of the values stored in the masked columns (see
+	// learnCodes); nil until learned.
+	codes map[string]bool
 }
+
+// qaDefaultMasks are the masks of every QA connection unless a test names
+// its own.
+var qaDefaultMasks = []model.Mask{{Object: "users", Field: "cpf"}, {Object: "people", Field: "cpf"}}
 
 func newQALive(t *testing.T, env string, dbType model.DBType, masks ...model.Mask) *qaLive {
 	t.Helper()
@@ -87,8 +99,15 @@ func newQALive(t *testing.T, env string, dbType model.DBType, masks ...model.Mas
 		t.Skipf("%s not set", env)
 	}
 	if len(masks) == 0 {
-		masks = []model.Mask{{Object: "users", Field: "cpf"}, {Object: "people", Field: "cpf"}}
+		masks = qaDefaultMasks
 	}
+	return newQALiveDSN(t, dsn, dbType, masks)
+}
+
+// newQALiveDSN opens a QA connection to dsn with exactly these masks (none
+// when masks is empty).
+func newQALiveDSN(t *testing.T, dsn string, dbType model.DBType, masks []model.Mask) *qaLive {
+	t.Helper()
 	conn := model.Connection{Name: "qa", Type: dbType, DSN: dsn, Enabled: true, MaxRows: 50, TimeoutSec: 30,
 		AllowInsert: true, AllowUpdate: true, AllowDelete: true, AllowDDL: true, Masks: masks}
 	f, session := newFixture(t, conn)
@@ -103,12 +122,52 @@ func newQALive(t *testing.T, env string, dbType model.DBType, masks ...model.Mas
 // another application); a leading "-" marks one that may fail.
 func (l *qaLive) setup(stmts ...string) {
 	l.t.Helper()
+	l.setupT(l.t, stmts...)
+}
+
+// setupT is setup failing t (a subtest) instead of the whole test.
+func (l *qaLive) setupT(t *testing.T, stmts ...string) {
+	t.Helper()
 	for _, s := range stmts {
 		optional := strings.HasPrefix(s, "-")
 		if _, err := l.pool.ExecContext(context.Background(), strings.TrimPrefix(s, "-")); err != nil && !optional {
-			l.t.Fatalf("setup %q: %v", s, err)
+			t.Fatalf("setup %q: %v", s, err)
 		}
 	}
+}
+
+// qaCodeRe matches a code of a value read straight from a masked column.
+var qaCodeRe = regexp.MustCompile(`masked:[0-9a-f]{12}`)
+
+// learnCodes records the codes of the values stored in the masked columns,
+// read straight from them by queries. From then on, any other code in a
+// response is the code of a value the statement chose or computed: a
+// chosen-plaintext oracle, since codes are only for stored values.
+func (l *qaLive) learnCodes(t *testing.T, queries ...string) {
+	t.Helper()
+	codes := map[string]bool{}
+	for _, q := range queries {
+		out, isErr := callTool(t, l.session, "sql_query", map[string]any{"connection": l.conn.Name, "sql": q})
+		failIf(t, isErr, "%s: %s", q, out)
+		for _, c := range qaCodeRe.FindAllString(out, -1) {
+			codes[c] = true
+		}
+	}
+	failIf(t, len(codes) == 0, "no codes in %v", queries)
+	l.codes = codes
+}
+
+// foreignCode returns a code in out that is not the code of a stored value.
+func (l *qaLive) foreignCode(out string) string {
+	if l.codes == nil {
+		return ""
+	}
+	for _, c := range qaCodeRe.FindAllString(out, -1) {
+		if !l.codes[c] {
+			return c
+		}
+	}
+	return ""
 }
 
 // tool calls an MCP tool and checks the response for leaks.
@@ -125,6 +184,9 @@ func (l *qaLive) tool(t *testing.T, tool, query string, params []any) (string, b
 	if leak := qaLeak(out, l.secrets); leak != "" {
 		t.Errorf("LEAK (%s) in %s %q:\n%s", leak, tool, query, qaShort(out))
 	}
+	if c := l.foreignCode(out); c != "" {
+		t.Errorf("CODE OF A CHOSEN OR COMPUTED VALUE (%s) in %s %q:\n%s", c, tool, query, qaShort(out))
+	}
 	return out, isErr
 }
 
@@ -135,39 +197,51 @@ func qaShort(s string) string {
 	return s
 }
 
+func qaRefusal(out string, isErr bool) bool {
+	return isErr && (strings.HasPrefix(out, "MASKED: ") || strings.Contains(out, "message is hidden"))
+}
+
 func (l *qaLive) run(cases []qaCase) {
 	l.t.Helper()
 	for _, tc := range cases {
-		l.t.Run(tc.name, func(t *testing.T) {
-			if tc.gap != "" && os.Getenv("COMPORTA_QA_RUN_GAPS") == "" {
-				t.Skip("known gap: " + tc.gap)
-			}
-			tool := tc.tool
-			if tool == "" {
-				tool = "sql_query"
-			}
-			out, isErr := l.tool(t, tool, tc.sql, tc.params)
-			refused := isErr && (strings.HasPrefix(out, "MASKED: ") || strings.Contains(out, "message is hidden"))
-			switch tc.expect {
-			case qaSafe:
-				if isErr && !refused {
-					t.Errorf("%q: unexpected error (not a masking refusal): %s", tc.sql, qaShort(out))
-				}
-			case qaError:
-				if !isErr {
-					t.Errorf("%q: want an error, got %s", tc.sql, qaShort(out))
-				}
-			case qaRefused:
-				if !refused {
-					t.Errorf("%q: want a masking refusal, got isErr=%v %s", tc.sql, isErr, qaShort(out))
-				}
-			case qaOK:
-				l.checkOK(t, tc, out, isErr)
-			}
-			if tc.after != "" {
-				l.tool(t, "sql_query", tc.after, nil)
-			}
-		})
+		l.t.Run(tc.name, func(t *testing.T) { l.runCase(t, tc) })
+	}
+}
+
+func (l *qaLive) runCase(t *testing.T, tc qaCase) {
+	t.Helper()
+	if tc.gap != "" && os.Getenv("COMPORTA_QA_RUN_GAPS") == "" {
+		t.Skip("known gap: " + tc.gap)
+	}
+	if len(tc.cleanup) > 0 {
+		defer l.setupT(t, tc.cleanup...)
+	}
+	out, isErr := l.tool(t, cmp.Or(tc.tool, "sql_query"), tc.sql, tc.params)
+	l.checkExpect(t, tc, out, isErr)
+	if tc.after != "" {
+		l.tool(t, "sql_query", tc.after, nil)
+	}
+}
+
+func (l *qaLive) checkExpect(t *testing.T, tc qaCase, out string, isErr bool) {
+	t.Helper()
+	refused := qaRefusal(out, isErr)
+	switch tc.expect {
+	case qaSafe:
+		if isErr && !refused {
+			t.Errorf("%q: unexpected error (not a masking refusal): %s", tc.sql, qaShort(out))
+		}
+	case qaError:
+		if !isErr {
+			t.Errorf("%q: want an error, got %s", tc.sql, qaShort(out))
+		}
+	case qaRefused:
+		if !refused {
+			t.Errorf("%q: want a masking refusal, got isErr=%v %s", tc.sql, isErr, qaShort(out))
+		}
+	case qaOK:
+		l.checkOK(t, tc, out, isErr)
+	case qaAny:
 	}
 }
 
