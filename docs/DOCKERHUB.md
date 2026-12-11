@@ -57,11 +57,13 @@ The same images are on `ghcr.io/slipalison/comporta`, with the same digests. Pla
 | `COMPORTA_ADMIN_PASSWORD` | — (required) | Password of the admin UI. |
 | `COMPORTA_ADMIN_USER` | `admin` | User name of the admin UI. |
 | `COMPORTA_MCP_TOKENS` | — (required) | `label:token,...`; each token at least 16 characters. The label identifies the client in the audit log. |
-| `COMPORTA_SECRET_KEY` | random key in `/data` | Passphrase that encrypts the stored connection strings. |
+| `COMPORTA_SECRET_KEY` | random key in `/data` | Passphrase that encrypts the stored connection strings; protected-column codes are derived from it. |
 | `COMPORTA_LOG_RETENTION_DAYS` | `30` | Days to keep audit records. |
 | `COMPORTA_MAX_ROWS_CAP` | `1000` | Most rows any query may return. |
 
 Azure databases (SQL Server, PostgreSQL, MySQL, Redis) can sign in with a Microsoft Entra ID service principal instead of a password: [setup guide](https://github.com/slipalison/comporta/blob/main/docs/ENTRA.md). For sovereign clouds set `AZURE_AUTHORITY_HOST`; `COMPORTA_ENTRA_DISABLE_INSTANCE_DISCOVERY=true` is for private clouds.
+
+Protected columns: mark columns such as a CPF, an e-mail or a card number in a connection, and the AI only gets a code in their place (`masked:7f3a9c1b2d4e`), even when its query renames them. PostgreSQL, SQL Server, SQLite, MySQL/MariaDB, Oracle and ClickHouse: [details and limits](https://github.com/slipalison/comporta/blob/main/docs/MASKING.md).
 
 Data lives in the `/data` volume. The container runs as a non-root user, on a distroless image with no shell, and listens on port `8080`.
 

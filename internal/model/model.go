@@ -44,7 +44,29 @@ type DBTypeInfo struct {
 	// show for it: no user or password, TLS on.
 	Entra           bool   `json:"entra,omitempty"`
 	EntraDSNExample string `json:"entra_dsn_example,omitempty"`
+	// Mask says how the gateway hides masked columns on this type; empty
+	// when the type cannot mask yet.
+	Mask MaskMode `json:"mask,omitempty"`
 }
+
+// MaskMode is how a database type enforces masked columns (see Mask).
+type MaskMode string
+
+const (
+	// MaskOrigin: the database reports where each result column comes from,
+	// so a masked column stays masked under an alias, in a CTE, a subquery or
+	// a view, and queries may filter on it.
+	MaskOrigin MaskMode = "origin"
+	// MaskStrict: the driver cannot tell where a result column comes from.
+	// Columns are masked by name, and a statement that names a masked
+	// column is refused.
+	MaskStrict MaskMode = "strict"
+	// MaskSource: values are replaced inside the database, before any stage
+	// the AI wrote can read them (MongoDB).
+	MaskSource MaskMode = "source"
+	// MaskKeys: matching keys are hidden from the AI altogether (Redis).
+	MaskKeys MaskMode = "keys"
+)
 
 var DBTypes = map[DBType]DBTypeInfo{
 	Postgres: {
@@ -55,6 +77,7 @@ var DBTypes = map[DBType]DBTypeInfo{
 		DSNExample:      "postgres://user:pass@host:5432/dbname?sslmode=disable",
 		Entra:           true,
 		EntraDSNExample: "postgres://myserver.postgres.database.azure.com:5432/dbname?sslmode=verify-full",
+		Mask:            MaskOrigin,
 	},
 	SQLServer: {
 		Label:           "Microsoft SQL Server",
@@ -64,6 +87,7 @@ var DBTypes = map[DBType]DBTypeInfo{
 		DSNExample:      "sqlserver://user:pass@host:1433?database=dbname&encrypt=disable",
 		Entra:           true,
 		EntraDSNExample: "sqlserver://myserver.database.windows.net?database=dbname&encrypt=true",
+		Mask:            MaskOrigin,
 	},
 	MySQL: {
 		Label:           "MySQL / MariaDB",
@@ -73,6 +97,7 @@ var DBTypes = map[DBType]DBTypeInfo{
 		DSNExample:      "mysql://user:pass@host:3306/dbname",
 		Entra:           true,
 		EntraDSNExample: "mysql://myserver.mysql.database.azure.com:3306/dbname?tls=true",
+		Mask:            MaskStrict,
 	},
 	SQLite: {
 		Label:       "SQLite",
@@ -80,6 +105,7 @@ var DBTypes = map[DBType]DBTypeInfo{
 		Dialect:     "SQLite SQL: LIMIT n, datetime('now'), loose typing",
 		Placeholder: "?",
 		DSNExample:  "/data/files/app.db",
+		Mask:        MaskOrigin,
 	},
 	Oracle: {
 		Label:       "Oracle Database",
@@ -87,6 +113,7 @@ var DBTypes = map[DBType]DBTypeInfo{
 		Dialect:     `Oracle SQL: FETCH FIRST n ROWS ONLY (or ROWNUM), "double quotes" for case-sensitive identifiers, unquoted names are upper case, SYSDATE, DUAL, schemas are users. No trailing semicolon needed`,
 		Placeholder: ":1, :2, ...",
 		DSNExample:  "oracle://user:pass@host:1521/service_name",
+		Mask:        MaskStrict,
 	},
 	ClickHouse: {
 		Label:       "ClickHouse",
@@ -94,6 +121,7 @@ var DBTypes = map[DBType]DBTypeInfo{
 		Dialect:     "ClickHouse SQL: LIMIT n, `backticks` or \"double quotes\" for identifiers, now(), toDate(), arrays and maps, databases instead of schemas. Columnar and append-oriented: prefer aggregations, avoid row-by-row updates",
 		Placeholder: "?",
 		DSNExample:  "clickhouse://user:pass@host:9000/dbname",
+		Mask:        MaskStrict,
 	},
 	Redis: {
 		Label:           "Redis / Valkey",
@@ -108,6 +136,19 @@ var DBTypes = map[DBType]DBTypeInfo{
 		DSNExample: "mongodb://user:pass@host:27017/dbname?authSource=admin",
 	},
 }
+
+// Mask is one masked column. On SQL types Object is "table" or
+// "schema.table" (no schema matches the table in any schema) and Field the
+// column; on MongoDB they are the collection and a dotted field path; on
+// Redis Object is a key glob such as "session:*" and Field is empty.
+// Names compare case-insensitively.
+type Mask struct {
+	Object string `json:"object"`
+	Field  string `json:"field,omitempty"`
+}
+
+// MaskMode is how this type enforces Connection.Masks; empty when it cannot.
+func (t DBType) MaskMode() MaskMode { return DBTypes[t].Mask }
 
 func (t DBType) Valid() bool { _, ok := DBTypes[t]; return ok }
 func (t DBType) IsSQL() bool { return DBTypes[t].SQL }
@@ -170,6 +211,7 @@ type Connection struct {
 	AllowUpdate bool       `json:"allow_update"`
 	AllowDelete bool       `json:"allow_delete"`
 	AllowDDL    bool       `json:"allow_ddl"`
+	Masks       []Mask     `json:"masks"`
 	MaxRows     int        `json:"max_rows"`
 	TimeoutSec  int        `json:"timeout_sec"`
 	CreatedAt   time.Time  `json:"created_at"`

@@ -122,23 +122,51 @@ func (s *Store) reencrypt(ctx context.Context) error {
 func (s *Store) Close() error { return s.db.Close() }
 
 const connColumns = `id, name, type, description, dsn_enc, auth, entra_enc, db_name, enabled, allow_insert,
-	allow_update, allow_delete, allow_ddl, max_rows, timeout_sec, created_at, updated_at`
+	allow_update, allow_delete, allow_ddl, masks, max_rows, timeout_sec, created_at, updated_at`
 
 func (s *Store) scanConnection(row interface{ Scan(...any) error }) (model.Connection, error) {
 	var c model.Connection
-	var dsnEnc, entraEnc string
+	var dsnEnc, entraEnc, masks string
 	var created, updated int64
 	err := row.Scan(&c.ID, &c.Name, &c.Type, &c.Description, &dsnEnc, &c.Auth, &entraEnc, &c.Database, &c.Enabled,
-		&c.AllowInsert, &c.AllowUpdate, &c.AllowDelete, &c.AllowDDL, &c.MaxRows, &c.TimeoutSec, &created, &updated)
+		&c.AllowInsert, &c.AllowUpdate, &c.AllowDelete, &c.AllowDDL, &masks, &c.MaxRows, &c.TimeoutSec, &created, &updated)
 	if err != nil {
 		return c, err
 	}
 	c.CreatedAt, c.UpdatedAt = time.UnixMilli(created), time.UnixMilli(updated)
+	if c.Masks, err = openMasks(masks); err != nil {
+		return c, err
+	}
 	if c.DSN, err = s.cipher.Decrypt(dsnEnc); err != nil {
 		return c, err
 	}
 	c.Entra, err = s.openEntra(entraEnc)
 	return c, err
+}
+
+// openMasks reads the masks column. It never returns nil, so the API always
+// sends an array and callers can range without a check.
+func openMasks(stored string) ([]model.Mask, error) {
+	masks := []model.Mask{}
+	if stored == "" {
+		return masks, nil
+	}
+	if err := json.Unmarshal([]byte(stored), &masks); err != nil {
+		return nil, fmt.Errorf("reading the masked columns: %w", err)
+	}
+	if masks == nil { // the column held JSON null
+		masks = []model.Mask{}
+	}
+	return masks, nil
+}
+
+// storeMasks is the JSON written to the masks column; nil becomes "[]".
+func storeMasks(masks []model.Mask) (string, error) {
+	if masks == nil {
+		masks = []model.Mask{}
+	}
+	b, err := json.Marshal(masks)
+	return string(b), err
 }
 
 // sealEntra encrypts the whole service principal, secret included, as JSON;
@@ -180,13 +208,24 @@ type sealedEntra struct {
 	Username   string `json:"username"`
 }
 
-// sealConnection returns the encrypted DSN and Entra ID settings.
-func (s *Store) sealConnection(c *model.Connection) (dsnEnc, entraEnc string, err error) {
-	if dsnEnc, err = s.cipher.Encrypt(c.DSN); err != nil {
-		return "", "", err
+// storedConnection is what a connection writes besides its plain columns.
+type storedConnection struct {
+	dsnEnc, entraEnc, masks string
+}
+
+// sealConnection returns the encrypted DSN and Entra ID settings and the
+// masked columns as JSON.
+func (s *Store) sealConnection(c *model.Connection) (storedConnection, error) {
+	var sc storedConnection
+	var err error
+	if sc.dsnEnc, err = s.cipher.Encrypt(c.DSN); err != nil {
+		return sc, err
 	}
-	entraEnc, err = s.sealEntra(c.Entra)
-	return dsnEnc, entraEnc, err
+	if sc.entraEnc, err = s.sealEntra(c.Entra); err != nil {
+		return sc, err
+	}
+	sc.masks, err = storeMasks(c.Masks)
+	return sc, err
 }
 
 func (s *Store) ListConnections(ctx context.Context) ([]model.Connection, error) {
@@ -215,16 +254,16 @@ func (s *Store) GetConnection(ctx context.Context, id int64) (model.Connection, 
 }
 
 func (s *Store) CreateConnection(ctx context.Context, c *model.Connection) error {
-	enc, entraEnc, err := s.sealConnection(c)
+	sc, err := s.sealConnection(c)
 	if err != nil {
 		return err
 	}
 	now := time.Now()
 	res, err := s.db.ExecContext(ctx, `INSERT INTO connections (name, type, description, dsn_enc, auth, entra_enc, db_name,
-		enabled, allow_insert, allow_update, allow_delete, allow_ddl, max_rows, timeout_sec, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		c.Name, c.Type, c.Description, enc, c.Auth, entraEnc, c.Database, c.Enabled, c.AllowInsert, c.AllowUpdate,
-		c.AllowDelete, c.AllowDDL, c.MaxRows, c.TimeoutSec, now.UnixMilli(), now.UnixMilli())
+		enabled, allow_insert, allow_update, allow_delete, allow_ddl, masks, max_rows, timeout_sec, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.Name, c.Type, c.Description, sc.dsnEnc, c.Auth, sc.entraEnc, c.Database, c.Enabled, c.AllowInsert, c.AllowUpdate,
+		c.AllowDelete, c.AllowDDL, sc.masks, c.MaxRows, c.TimeoutSec, now.UnixMilli(), now.UnixMilli())
 	if err != nil {
 		return uniqueErr(err, c.Name)
 	}
@@ -234,16 +273,16 @@ func (s *Store) CreateConnection(ctx context.Context, c *model.Connection) error
 }
 
 func (s *Store) UpdateConnection(ctx context.Context, c *model.Connection) error {
-	enc, entraEnc, err := s.sealConnection(c)
+	sc, err := s.sealConnection(c)
 	if err != nil {
 		return err
 	}
 	c.UpdatedAt = time.Now()
 	res, err := s.db.ExecContext(ctx, `UPDATE connections SET name = ?, type = ?, description = ?, dsn_enc = ?,
 		auth = ?, entra_enc = ?, db_name = ?, enabled = ?, allow_insert = ?, allow_update = ?, allow_delete = ?,
-		allow_ddl = ?, max_rows = ?, timeout_sec = ?, updated_at = ? WHERE id = ?`,
-		c.Name, c.Type, c.Description, enc, c.Auth, entraEnc, c.Database, c.Enabled, c.AllowInsert, c.AllowUpdate,
-		c.AllowDelete, c.AllowDDL, c.MaxRows, c.TimeoutSec, c.UpdatedAt.UnixMilli(), c.ID)
+		allow_ddl = ?, masks = ?, max_rows = ?, timeout_sec = ?, updated_at = ? WHERE id = ?`,
+		c.Name, c.Type, c.Description, sc.dsnEnc, c.Auth, sc.entraEnc, c.Database, c.Enabled, c.AllowInsert, c.AllowUpdate,
+		c.AllowDelete, c.AllowDDL, sc.masks, c.MaxRows, c.TimeoutSec, c.UpdatedAt.UnixMilli(), c.ID)
 	if err != nil {
 		return uniqueErr(err, c.Name)
 	}

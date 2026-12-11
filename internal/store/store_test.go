@@ -269,3 +269,40 @@ func TestOpenReencryptsLegacyEntra(t *testing.T) {
 	got, err := st.GetConnection(ctx, conn.ID)
 	failIf(t, err != nil || got.Entra == nil || *got.Entra != *e, "after re-encryption: %+v %v", got.Entra, err)
 }
+
+func TestMasksRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "comporta.db"), plainCipher(t))
+	failIf(t, err != nil, "%v", err)
+	defer func() { _ = st.Close() }()
+
+	// No masks: stored as "[]" and read back as an empty, non-nil slice.
+	conn := model.Connection{Name: "pg", Type: model.Postgres, DSN: "postgres://h/db"}
+	failIf(t, st.CreateConnection(ctx, &conn) != nil, "create")
+	got, err := st.GetConnection(ctx, conn.ID)
+	failIf(t, err != nil || got.Masks == nil || len(got.Masks) != 0, "no masks: %#v %v", got.Masks, err)
+	var raw string
+	_ = st.db.QueryRowContext(ctx, "SELECT masks FROM connections WHERE id = ?", conn.ID).Scan(&raw)
+	failIf(t, raw != "[]", "stored: %q", raw)
+
+	want := []model.Mask{{Object: "public.users", Field: "cpf"}, {Object: "orders", Field: "card_number"}}
+	got.Masks = want
+	failIf(t, st.UpdateConnection(ctx, &got) != nil, "update")
+	again, err := st.GetConnection(ctx, conn.ID)
+	failIf(t, err != nil || len(again.Masks) != 2 || again.Masks[0] != want[0] || again.Masks[1] != want[1],
+		"after update: %+v %v", again.Masks, err)
+	// Plain JSON: column names are not secrets.
+	_ = st.db.QueryRowContext(ctx, "SELECT masks FROM connections WHERE id = ?", conn.ID).Scan(&raw)
+	failIf(t, !strings.Contains(raw, `"field":"cpf"`), "stored: %q", raw)
+
+	list, err := st.ListConnections(ctx)
+	failIf(t, err != nil || len(list) != 1 || len(list[0].Masks) != 2, "list: %+v %v", list, err)
+
+	// A null or corrupt value: null reads as empty, garbage is an error.
+	_, _ = st.db.ExecContext(ctx, "UPDATE connections SET masks = 'null'")
+	got, err = st.GetConnection(ctx, conn.ID)
+	failIf(t, err != nil || got.Masks == nil || len(got.Masks) != 0, "null: %#v %v", got.Masks, err)
+	_, _ = st.db.ExecContext(ctx, "UPDATE connections SET masks = '{'")
+	_, err = st.GetConnection(ctx, conn.ID)
+	failIf(t, err == nil || !strings.Contains(err.Error(), "masked columns"), "corrupt: %v", err)
+}

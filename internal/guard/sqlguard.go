@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/slipalison/comporta/internal/model"
 )
@@ -49,11 +50,28 @@ const (
 	tkLParen
 	tkDot
 	tkOther
+	tkRParen
+	tkComma
+	tkStar
+	tkLBracket // [ or { where they are not quotes
+	tkRBracket
+	tkString  // '...', $$...$$, q'[...]': text is the content
+	tkIdent   // "...", `...`, [...]: text is the content
+	tkComment // text is the comment body
 )
 
 type token struct {
 	kind tokKind
-	text string // upper-cased for words
+	text string // upper-cased for words; the content for quoted text and comments
+	// unicode marks a PostgreSQL U&'...' or U&"..." whose \XXXX escapes
+	// are decoded later (they may be followed by UESCAPE).
+	unicode bool
+	// pos is where the token starts in the statement.
+	pos int
+	// raw is the content with the backslashes of escapes only dropped
+	// (\x66 as x66), when that differs from text: names are looked for in
+	// both, in case the server decodes an escape differently.
+	raw string
 }
 
 var readLeaders = []string{"SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "VALUES", "TABLE", "("}
@@ -167,11 +185,35 @@ func keywordOps(dbType model.DBType, toks []token) (map[model.Op]bool, map[strin
 		for _, op := range keywordWrites(t.text, nextParen) {
 			ops[op] = true
 		}
+		if showCreateRead(dbType, toks, i) {
+			continue
+		}
 		if slices.Contains(adminAnywhere, t.text) || (dbType == model.SQLServer && slices.Contains(mssqlAdminAnywhere, t.text)) {
 			ops[model.OpDDL] = true
 		}
 	}
 	return ops, seen
+}
+
+// showCreateRead: the CREATE at i is that of SHOW CREATE [TEMPORARY] TABLE
+// or SHOW CREATE VIEW (MySQL, MariaDB, ClickHouse), a read of the object's
+// definition. Other SHOW CREATE forms stay DDL: SHOW CREATE USER can show
+// authentication hashes.
+func showCreateRead(dbType model.DBType, toks []token, i int) bool {
+	if (dbType != model.MySQL && dbType != model.ClickHouse) || i != 1 || toks[0].kind != tkWord || toks[0].text != "SHOW" || toks[i].text != "CREATE" {
+		return false
+	}
+	next := func(k int) string {
+		if k < len(toks) && toks[k].kind == tkWord {
+			return toks[k].text
+		}
+		return ""
+	}
+	obj := next(2)
+	if obj == "TEMPORARY" && dbType == model.ClickHouse {
+		obj = next(3)
+	}
+	return obj == "TABLE" || obj == "VIEW"
 }
 
 // keywordWrites is what a single write keyword requires.
@@ -218,8 +260,10 @@ func isWordStart(dbType model.DBType, c byte) bool {
 	if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 0x80 {
 		return true
 	}
-	// @var, @@ROWCOUNT, #temp are identifiers in T-SQL
-	return dbType == model.SQLServer && (c == '@' || c == '#')
+	// @var, @@ROWCOUNT, #temp are identifiers in T-SQL; @var and
+	// @@sql_mode are variables in MySQL, never the name of an object
+	return dbType == model.SQLServer && (c == '@' || c == '#') || dbType == model.MySQL && c == '@'
+
 }
 
 func isWordChar(dbType model.DBType, c byte) bool {
@@ -231,6 +275,21 @@ func isWordChar(dbType model.DBType, c byte) bool {
 // tokenizer thought a region was a literal while the database executes it as
 // code, a write could slip past the classifier.
 func tokenize(dbType model.DBType, s string) ([]token, error) {
+	all, err := lexAll(dbType, s)
+	if err != nil {
+		return nil, err
+	}
+	toks := all[:0:0]
+	for _, t := range all {
+		if t.kind != tkComment {
+			toks = append(toks, t)
+		}
+	}
+	return toks, nil
+}
+
+// lexAll is tokenize keeping the comments, which the masking scanner reads.
+func lexAll(dbType model.DBType, s string) ([]token, error) {
 	l := lexer{db: dbType, s: s}
 	var toks []token
 	for i := 0; i < len(s); {
@@ -239,7 +298,9 @@ func tokenize(dbType model.DBType, s string) ([]token, error) {
 			return nil, err
 		}
 		if tok != nil {
-			toks = append(toks, *tok)
+			t := *tok
+			t.pos = i
+			toks = append(toks, t)
 		}
 		i = next
 	}
@@ -255,28 +316,30 @@ type lexer struct {
 var other = &token{kind: tkOther}
 
 // next reads what starts at i and returns where the following one starts,
-// with the token read, or nil for whitespace and comments.
+// with the token read, or nil for whitespace.
 func (l lexer) next(i int) (int, *token, error) {
 	c := l.s[i]
-	switch {
-	case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f':
+	if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
 		return i + 1, nil, nil
-	case l.at(i, "--") || (c == '#' && (l.db == model.MySQL || l.db == model.ClickHouse)):
-		return l.skipLine(i), nil, nil
-	case l.at(i, "/*"):
-		end, err := l.skipBlock(i)
-		return end, nil, err
+	}
+	if end, tok, ok, err := l.comment(i); ok {
+		return end, tok, err
+	}
+	if end, tok, ok, err := l.prefixedString(i); ok {
+		return end, tok, err
 	}
 	if closing, ok := l.quote(c); ok {
 		end, err := skipQuoted(l.s, i, closing, l.backslashEscapes(c))
-		return end, other, err
+		if err != nil {
+			return 0, nil, err
+		}
+		return end, l.quoted(c, i, end, l.backslashEscapes(c)), nil
 	}
 	switch {
 	case (c == '$' && (l.db == model.Postgres || l.db == model.ClickHouse)):
 		return l.dollar(i)
 	case l.db == model.Oracle && l.oracleQuote(i) > 0:
-		end, err := l.skipOracleQuote(i)
-		return end, other, err
+		return l.oracleString(i)
 	case isWordStart(l.db, c):
 		j := l.span(i+1, func(b byte) bool { return isWordChar(l.db, b) })
 		return j, &token{kind: tkWord, text: strings.ToUpper(l.s[i:j])}, nil
@@ -287,6 +350,212 @@ func (l lexer) next(i int) (int, *token, error) {
 }
 
 func (l lexer) at(i int, prefix string) bool { return strings.HasPrefix(l.s[i:], prefix) }
+
+// comment reads a line or block comment starting at i; ok is false when
+// none starts there.
+func (l lexer) comment(i int) (end int, tok *token, ok bool, err error) {
+	switch {
+	case l.lineComment(i):
+		end = l.skipLine(i)
+	case l.at(i, "/*"):
+		if end, err = l.skipBlock(i); err != nil {
+			return 0, nil, true, err
+		}
+	default:
+		return 0, nil, false, nil
+	}
+	return end, &token{kind: tkComment, text: l.s[i:end]}, true, nil
+}
+
+// oracleString reads an Oracle q'[...]' literal starting at i.
+func (l lexer) oracleString(i int) (int, *token, error) {
+	end, err := l.skipOracleQuote(i)
+	if err != nil {
+		return 0, nil, err
+	}
+	start := i + l.oracleQuote(i) + 1
+	return end, &token{kind: tkString, text: l.s[start : end-2]}, nil
+}
+
+// lineComment reports whether a comment running to the end of the line
+// starts at i. MySQL only treats -- as a comment when whitespace (or the end)
+// follows: "1--1" is 1 - (-1) there, and reading it as a comment would hide
+// code from the classifier.
+func (l lexer) lineComment(i int) bool {
+	if l.at(i, "--") {
+		if l.db != model.MySQL || i+2 >= len(l.s) {
+			return true
+		}
+		n := l.s[i+2]
+		return n == ' ' || n == '\t' || n == '\n' || n == '\r' || n == '\f' || n == '\v' || n < ' '
+	}
+	return l.s[i] == '#' && (l.db == model.MySQL || l.db == model.ClickHouse)
+}
+
+// prefixedString reads PostgreSQL E'...' (backslash escapes) and U&'...' /
+// U&"..." (unicode escapes). Without this, an escaped quote in E'...' would
+// end the literal too early and the rest of the statement would be misread.
+func (l lexer) prefixedString(i int) (int, *token, bool, error) {
+	if l.db != model.Postgres {
+		return 0, nil, false, nil
+	}
+	c := l.s[i]
+	switch {
+	case (c == 'E' || c == 'e') && l.at(i+1, "'"):
+		end, err := skipQuoted(l.s, i+1, '\'', true)
+		if err != nil {
+			return 0, nil, true, err
+		}
+		return end, l.quoted('\'', i+1, end, true), true, nil
+	case (c == 'U' || c == 'u') && (l.at(i+1, "&'") || l.at(i+1, "&\"")):
+		q := l.s[i+2]
+		end, err := skipQuoted(l.s, i+2, q, false)
+		if err != nil {
+			return 0, nil, true, err
+		}
+		tok := l.quoted(q, i+2, end, false)
+		tok.unicode = true
+		return end, tok, true, nil
+	}
+	return 0, nil, false, nil
+}
+
+// quoted builds the token of a quoted region [start, end): its content with
+// doubled quotes (and backslash escapes, where they apply) undone.
+func (l lexer) quoted(open byte, start, end int, backslash bool) *token {
+	closing, _ := l.quote(open)
+	if closing == 0 {
+		closing = open
+	}
+	body := l.s[start+1 : end-1]
+	body = strings.ReplaceAll(body, string([]byte{closing, closing}), string(closing))
+	raw := ""
+	if backslash && strings.Contains(body, "\\") {
+		raw = strings.ReplaceAll(strings.ReplaceAll(body, "\\\\", "\x00"), "\\", "")
+		raw = strings.ReplaceAll(raw, "\x00", "\\")
+		body = l.unbackslash(body)
+	}
+	kind := tkIdent
+	if open == '\'' || (open == '"' && l.db == model.MySQL) {
+		kind = tkString
+	}
+	if l.db == model.Oracle && kind == tkString && strings.Contains(body, "\\") {
+		raw = unescapeUnicode(body, '\\') // what UNISTR('\0063pf') makes of it
+	}
+	return &token{kind: kind, text: body, raw: raw}
+}
+
+// unbackslash decodes the backslash escapes of a literal or quoted name as
+// the server does, so that the names inside are seen: ClickHouse reads
+// `cp\x66` as cpf, PostgreSQL E'\x63pf' and E'\143pf' too.
+func (l lexer) unbackslash(s string) string {
+	if !strings.Contains(s, "\\") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 == len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		i++
+		if n := l.numericEscape(s[i:], &b); n > 0 {
+			i += n - 1
+			continue
+		}
+		if c, ok := simpleEscapes[l.db][s[i]]; ok {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+// simpleEscapes are each dialect's one-letter escapes; any other \c is c
+// (MySQL keeps \% and \_ as two characters, which changes no name).
+var simpleEscapes = map[model.DBType]map[byte]byte{
+	model.MySQL:      {'0': 0, 'b': 8, 'n': '\n', 'r': '\r', 't': '\t', 'Z': 26},
+	model.ClickHouse: {'0': 0, 'a': 7, 'b': 8, 'f': 12, 'n': '\n', 'r': '\r', 't': '\t', 'v': 11},
+	model.Postgres:   {'b': 8, 'f': 12, 'n': '\n', 'r': '\r', 't': '\t'},
+}
+
+// escapeForm is a numeric escape: an optional lead letter, then min to max
+// digits in base.
+type escapeForm struct {
+	lead     byte
+	base     uint32
+	min, max int
+}
+
+var numericEscapes = map[model.DBType][]escapeForm{
+	model.ClickHouse: {{'x', 16, 2, 2}},
+	model.Postgres:   {{'x', 16, 1, 2}, {'u', 16, 4, 4}, {'U', 16, 8, 8}, {0, 8, 1, 3}},
+}
+
+// numericEscape decodes the escape after a backslash at the start of s when
+// it is numeric (ClickHouse \xHH; PostgreSQL \xH[H], \ooo, \uXXXX,
+// \UXXXXXXXX) and returns how many bytes it used, or 0.
+func (l lexer) numericEscape(s string, b *strings.Builder) int {
+	for _, f := range numericEscapes[l.db] {
+		if n := f.decode(s, b); n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+func (f escapeForm) decode(s string, b *strings.Builder) int {
+	start := 0
+	if f.lead != 0 {
+		if s[0] != f.lead {
+			return 0
+		}
+		start = 1
+	}
+	end := start
+	for end < len(s) && end-start < f.max && digitIn(s[end], f.base) {
+		end++
+	}
+	if end-start < f.min {
+		return 0
+	}
+	var v uint32 // at most eight hex digits: they fit
+	for _, c := range []byte(s[start:end]) {
+		v = v*f.base + digitValue(c)
+	}
+	if f.lead == 'u' || f.lead == 'U' {
+		r := unicode.ReplacementChar // what WriteRune writes for any value out of range
+		if v <= unicode.MaxRune {
+			r = rune(v) // #nosec G115 -- v <= unicode.MaxRune
+		}
+		b.WriteRune(r)
+		return end
+	}
+	// At most two hex or three octal digits. An octal escape above \377
+	// keeps its low byte, as PostgreSQL's lexer does.
+	b.WriteByte(byte(v)) // #nosec G115 -- the low byte, on purpose
+	return end
+}
+
+// digitValue is the value of a digit digitIn accepted.
+func digitValue(c byte) uint32 {
+	if c <= '9' {
+		return uint32(c - '0')
+	}
+	return uint32((c|0x20)-'a') + 10
+}
+
+func digitIn(c byte, base uint32) bool {
+	switch {
+	case c >= '0' && c <= '7':
+		return true
+	case c == '8' || c == '9':
+		return base == 16
+	}
+	c |= 0x20
+	return base == 16 && c >= 'a' && c <= 'f'
+}
 
 // span returns the first index from i whose byte does not satisfy ok.
 func (l lexer) span(i int, ok func(byte) bool) int {
@@ -391,19 +660,19 @@ func (l lexer) dollar(i int) (int, *token, error) {
 	if end < 0 {
 		return 0, nil, errors.New("unterminated dollar-quoted string")
 	}
-	return j + 1 + end + len(tag), other, nil
+	return j + 1 + end + len(tag), &token{kind: tkString, text: l.s[j+1 : j+1+end]}, nil
+}
+
+var punctuationKinds = map[byte]tokKind{
+	';': tkSemicolon, '(': tkLParen, ')': tkRParen, '.': tkDot, ',': tkComma, '*': tkStar,
+	'[': tkLBracket, '{': tkLBracket, ']': tkRBracket, '}': tkRBracket,
 }
 
 func punctuation(c byte) *token {
-	switch c {
-	case ';':
-		return &token{kind: tkSemicolon}
-	case '(':
-		return &token{kind: tkLParen}
-	case '.':
-		return &token{kind: tkDot}
+	if k, ok := punctuationKinds[c]; ok {
+		return &token{kind: k, text: string(c)}
 	}
-	return other
+	return &token{kind: tkOther, text: string(c)}
 }
 
 // skipQuoted returns the index just after the closing quote. A doubled

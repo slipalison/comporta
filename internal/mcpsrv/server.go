@@ -22,6 +22,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/slipalison/comporta/internal/db"
+	"github.com/slipalison/comporta/internal/mask"
 	"github.com/slipalison/comporta/internal/model"
 	"github.com/slipalison/comporta/internal/store"
 )
@@ -32,7 +33,8 @@ How to work with it:
 1. Call list_connections to see each connection's name, database type, SQL dialect, placeholder style and allowed operations. Pick the connection whose description matches the user's request; if more than one could fit, ask the user.
 2. Call describe_schema to discover tables/collections and their columns/fields before writing queries.
 3. SQL connections (postgres, sqlserver, mysql, sqlite, oracle, clickhouse): use sql_query for reads and sql_execute for writes, written in that connection's dialect. MongoDB connections: use the mongo_* tools with MongoDB Extended JSON, never SQL. Redis connections: use redis_query for reads and redis_execute for writes, one command per call.
-4. Operations that are not enabled on a connection are refused with a DENIED message. Do not try to work around a denial; tell the user which permission is missing so they can enable it in the gateway's admin UI.`
+4. Operations that are not enabled on a connection are refused with a DENIED message. Do not try to work around a denial; tell the user which permission is missing so they can enable it in the gateway's admin UI.
+5. Some columns may be masked: list_connections lists them in masked_columns, with mask_mode. Their values reach you as masked:xxxxxxxxxxxx codes. The same value always gives the same code, so you can compare, count, group and join on them, but the real value cannot be recovered. With mask_mode "origin" you may also filter on a masked column (WHERE cpf = ? with a value the user gave you). With mask_mode "strict" a statement that names a masked column is refused with a MASKED: message: leave the column out (SELECT * still works, and it comes back masked). Do not try to work around masking; if the user needs the real values, they must ask the gateway's admin.`
 
 const maxAuditText = 20000
 
@@ -41,18 +43,21 @@ type Server struct {
 	store  *store.Store
 	reg    *db.Registry
 	maxCap int
+	// pseudo turns masked values into tokens (see Connection.Masks).
+	pseudo *mask.Pseudonymizer
 
 	mu    sync.Mutex
 	tools []string
 }
 
-func New(st *store.Store, reg *db.Registry, version string, maxCap int) *Server {
+func New(st *store.Store, reg *db.Registry, version string, maxCap int, pseudo *mask.Pseudonymizer) *Server {
 	return &Server{
 		srv: mcp.NewServer(&mcp.Implementation{Name: "comporta", Title: "Comporta", Version: version},
 			&mcp.ServerOptions{Instructions: instructions}),
 		store:  st,
 		reg:    reg,
 		maxCap: maxCap,
+		pseudo: pseudo,
 	}
 }
 
@@ -184,7 +189,7 @@ func (s *Server) buildTools(conns []model.Connection) []toolDef {
 	defs := []toolDef{{&mcp.Tool{
 		Name: "list_connections",
 		Description: "List the database connections this gateway exposes: name, database type (postgres, sqlserver, mysql, sqlite, mongodb), " +
-			"SQL dialect hints, parameter placeholder style, description, allowed/denied operations and which tools to use with each. " +
+			"SQL dialect hints, parameter placeholder style, description, allowed/denied operations, masked columns and which tools to use with each. " +
 			"Call this first when unsure which connection or tool fits the request.",
 		InputSchema: input(nil, map[string]*jsonschema.Schema{}),
 		Annotations: readOnly("List database connections"),
@@ -540,6 +545,10 @@ func (s *Server) handleListConnections(ctx context.Context, req *mcp.CallToolReq
 		Denied      []model.Op `json:"denied_operations"`
 		Tools       []string   `json:"use_tools"`
 		MaxRows     int        `json:"max_rows"`
+		// Only for connections with masked columns: "object.field" each,
+		// and how the type enforces them (see model.MaskMode).
+		MaskedColumns []string       `json:"masked_columns,omitempty"`
+		MaskMode      model.MaskMode `json:"mask_mode,omitempty"`
 	}
 	out := []view{}
 	for _, c := range conns {
@@ -555,8 +564,24 @@ func (s *Server) handleListConnections(ctx context.Context, req *mcp.CallToolReq
 		if c.Type == model.MongoDB {
 			v.Database = db.MongoDatabase(c)
 		}
+		if len(c.Masks) > 0 {
+			v.MaskedColumns, v.MaskMode = maskedColumns(c.Masks), c.Type.MaskMode()
+		}
 		out = append(out, v)
 	}
 	b, _ := json.Marshal(map[string]any{"connections": out})
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil
+}
+
+// maskedColumns renders masks as the AI reads them: "object.field", or just
+// the object when a mask has no field (a Redis key pattern).
+func maskedColumns(masks []model.Mask) []string {
+	out := make([]string, len(masks))
+	for i, m := range masks {
+		out[i] = m.Object
+		if m.Field != "" {
+			out[i] += "." + m.Field
+		}
+	}
+	return out
 }

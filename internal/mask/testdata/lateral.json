@@ -1,0 +1,47 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Nested Loop",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Join Type": "Inner",
+      "Startup Cost": 0.01,
+      "Total Cost": 1276.30,
+      "Plan Rows": 63000,
+      "Plan Width": 32,
+      "Output": ["k.value"],
+      "Inner Unique": false,
+      "Plans": [
+        {
+          "Node Type": "Seq Scan",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Relation Name": "users",
+          "Schema": "public",
+          "Alias": "u",
+          "Startup Cost": 0.00,
+          "Total Cost": 16.30,
+          "Plan Rows": 630,
+          "Plan Width": 124,
+          "Output": ["u.*"]
+        },
+        {
+          "Node Type": "Function Scan",
+          "Parent Relationship": "Inner",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Function Name": "jsonb_each_text",
+          "Schema": "pg_catalog",
+          "Alias": "k",
+          "Startup Cost": 0.01,
+          "Total Cost": 1.00,
+          "Plan Rows": 100,
+          "Plan Width": 32,
+          "Output": ["k.key", "k.value"],
+          "Function Call": "jsonb_each_text(to_jsonb(u.*))"
+        }
+      ]
+    }
+  }
+]

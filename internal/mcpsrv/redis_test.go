@@ -111,7 +111,10 @@ func TestToolHints(t *testing.T) {
 	if got := toolsFor(model.Connection{Type: model.Redis, AllowDelete: true}); strings.Join(got, ",") != "describe_schema,redis_query,redis_execute" {
 		t.Errorf("toolsFor redis: %v", got)
 	}
-	if got := trimStatement(" SELECT 1 FROM dual;; \n"); got != "SELECT 1 FROM dual" {
+	if got := trimStatement(model.SQLServer, "MERGE t USING s ON 1 = 1 WHEN MATCHED THEN DELETE ; ;\n"); got != "MERGE t USING s ON 1 = 1 WHEN MATCHED THEN DELETE;" {
+		t.Errorf("SQL Server keeps one semicolon: %q", got)
+	}
+	if got := trimStatement(model.Oracle, " SELECT 1 FROM dual;; \n"); got != "SELECT 1 FROM dual" {
 		t.Errorf("trimStatement: %q", got)
 	}
 }

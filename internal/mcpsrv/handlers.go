@@ -3,7 +3,9 @@ package mcpsrv
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/slipalison/comporta/internal/db"
 	"github.com/slipalison/comporta/internal/guard"
+	"github.com/slipalison/comporta/internal/mask"
 	"github.com/slipalison/comporta/internal/model"
 )
 
@@ -30,6 +33,24 @@ type describeArgs struct {
 	Schema     string `json:"schema"`
 	Database   string `json:"database"`
 	SampleSize int    `json:"sample_size"`
+}
+
+func (s *Server) describeSQL(ctx context.Context, c *call, conn model.Connection, a describeArgs) (*mcp.CallToolResult, error) {
+	pool, err := s.reg.SQL(conn)
+	if err != nil {
+		return c.failErr(ctx, conn, err)
+	}
+	res, err := db.DescribeSQL(ctx, pool, conn.Type, a.Schema, a.Object)
+	if err != nil {
+		return c.failErr(ctx, conn, err)
+	}
+	if a.Object != "" && res.RowCount == 0 {
+		return c.fail(model.StatusError, fmt.Sprintf("table %q not found; call describe_schema without object to list tables", a.Object))
+	}
+	if a.Object != "" {
+		addMaskedColumn(ctx, pool, conn, a.Object, res)
+	}
+	return c.ok(map[string]any{"connection": conn.Name, "db_type": conn.Type, "result": res}, int64(res.RowCount))
 }
 
 func (s *Server) handleDescribe(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -53,18 +74,7 @@ func (s *Server) handleDescribe(ctx context.Context, req *mcp.CallToolRequest) (
 		return s.describeRedis(ctx, c, conn, a)
 	}
 	if conn.Type != model.MongoDB {
-		pool, err := s.reg.SQL(conn)
-		if err != nil {
-			return c.failErr(ctx, conn, err)
-		}
-		res, err := db.DescribeSQL(ctx, pool, conn.Type, a.Schema, a.Object)
-		if err != nil {
-			return c.failErr(ctx, conn, err)
-		}
-		if a.Object != "" && res.RowCount == 0 {
-			return c.fail(model.StatusError, fmt.Sprintf("table %q not found; call describe_schema without object to list tables", a.Object))
-		}
-		return c.ok(map[string]any{"connection": conn.Name, "db_type": conn.Type, "result": res}, int64(res.RowCount))
+		return s.describeSQL(ctx, c, conn, a)
 	}
 
 	client, err := s.reg.Mongo(conn)
@@ -171,33 +181,137 @@ func (s *Server) runSQL(ctx context.Context, c *call, conn model.Connection, a s
 	if write && a.DryRun {
 		c.entry.Operation += " (dry-run)"
 	}
-	res, err := db.RunSQL(ctx, pool, conn.Type, db.SQLRequest{
-		Query:       trimStatement(a.SQL),
+	req := db.SQLRequest{
+		Query:       trimStatement(conn.Type, a.SQL),
 		Args:        sqlParams(a.Params),
 		Write:       write,
 		ReturnsRows: an.ReturnsRows,
 		DryRun:      a.DryRun,
 		MaxRows:     s.maxRows(conn, a.MaxRows),
-	})
+	}
+	// Connections without masks take the plain path, untouched.
+	if pol := mask.Compile(conn.Masks); pol != nil {
+		return s.runMaskedSQL(ctx, c, conn, pool, req, an, pol)
+	}
+	res, err := db.RunSQL(ctx, pool, conn.Type, req)
 	if err != nil {
 		return c.failErr(ctx, conn, err)
 	}
-	rows := int64(res.RowCount)
+	return c.ok(sqlResult(conn, an, res), sqlRows(res))
+}
+
+type sqlResponse struct {
+	Connection string `json:"connection"`
+	DBType     string `json:"db_type"`
+	Operation  string `json:"operation"`
+	*db.Result
+}
+
+func sqlResult(conn model.Connection, an guard.Analysis, res *db.Result) sqlResponse {
+	return sqlResponse{conn.Name, string(conn.Type), an.Operation(), res}
+}
+
+func sqlRows(res *db.Result) int64 {
 	if res.RowsAffected != nil {
-		rows = *res.RowsAffected
+		return *res.RowsAffected
 	}
-	return c.ok(struct {
-		Connection string `json:"connection"`
-		DBType     string `json:"db_type"`
-		Operation  string `json:"operation"`
-		*db.Result
-	}{conn.Name, string(conn.Type), an.Operation(), res}, rows)
+	return int64(res.RowCount)
+}
+
+// runMaskedSQL runs a statement on a connection with masked columns and
+// replaces the masked columns' values by pseudonyms.
+func (s *Server) runMaskedSQL(ctx context.Context, c *call, conn model.Connection, pool *sql.DB, req db.SQLRequest, an guard.Analysis, pol *mask.Policy) (*mcp.CallToolResult, error) {
+	sc, err := guard.ScanSQL(conn.Type, req.Query)
+	if err != nil {
+		return c.fail(model.StatusDenied, err.Error())
+	}
+	res, masked, err := db.RunMaskedSQL(ctx, pool, conn.Type, db.MaskedSQL{SQLRequest: req, Policy: pol, Analysis: an, Scan: sc})
+	var refusal *mask.Refusal
+	if errors.As(err, &refusal) {
+		return c.refuseMasked(refusal.Reason)
+	}
+	if err != nil {
+		return c.failErr(ctx, conn, err)
+	}
+	for i, f := range masked {
+		if f == mask.Clear {
+			continue
+		}
+		for r, row := range res.Rows {
+			row[i] = s.pseudo.TokenIn(f, res.FullValue(r, i))
+		}
+		res.Masked = append(res.Masked, res.Columns[i].Name)
+	}
+	note := ""
+	if len(res.Masked) > 0 {
+		note = "masked columns: " + strings.Join(res.Masked, ", ")
+	}
+	return c.okNote(sqlResult(conn, an, res), sqlRows(res), note)
+}
+
+// refuseMasked records a statement refused to protect masked columns as
+// denied, with the reason, and tells the AI how to rewrite it.
+func (c *call) refuseMasked(reason string) (*mcp.CallToolResult, error) {
+	c.record(model.StatusDenied, mask.RefusalPrefix+reason, 0)
+	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: mask.RefusalPrefix + reason}}}, nil
+}
+
+// okNote is ok with a note in the audit entry's message (which columns were
+// masked).
+func (c *call) okNote(v any, rows int64, note string) (*mcp.CallToolResult, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return c.fail(model.StatusError, "encoding result: "+err.Error())
+	}
+	c.record(model.StatusOK, note, rows)
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil
+}
+
+// addMaskedColumn adds a boolean "masked" column to describe_schema's
+// column list of a connection with masks: whether the column's values come
+// back masked. Views that derive from masked columns are included when the
+// catalog can be read.
+func addMaskedColumn(ctx context.Context, pool *sql.DB, conn model.Connection, object string, res *db.Result) {
+	pol := mask.Compile(conn.Masks)
+	if pol == nil || len(res.Columns) == 0 {
+		return
+	}
+	cat, err := db.MaskCatalog(ctx, pool, conn.Type, pol)
+	if err != nil {
+		cat = mask.BuildCatalog(conn.Type, pol, nil)
+	}
+	schemaCol, nameCol := -1, -1
+	for i, col := range res.Columns {
+		switch strings.ToLower(col.Name) {
+		case "table_schema":
+			schemaCol = i
+		case "column_name":
+			nameCol = i
+		}
+	}
+	if nameCol < 0 {
+		return
+	}
+	res.Columns = append(res.Columns, db.Column{Name: "masked", Type: "boolean"})
+	for i, row := range res.Rows {
+		schema := ""
+		if schemaCol >= 0 {
+			schema, _ = row[schemaCol].(string)
+		}
+		name, _ := row[nameCol].(string)
+		res.Rows[i] = append(row, cat.ColumnMasked(schema, object, name))
+	}
 }
 
 // trimStatement drops the trailing semicolons the classifier already accepted
-// as the end of the one statement: Oracle refuses them (ORA-00933).
-func trimStatement(q string) string {
-	return strings.TrimRight(strings.TrimSpace(q), "; \t\r\n")
+// as the end of the one statement: Oracle refuses them (ORA-00933). SQL
+// Server keeps one, which MERGE requires (error 10713).
+func trimStatement(dbType model.DBType, q string) string {
+	out := strings.TrimRight(strings.TrimSpace(q), "; \t\r\n")
+	if dbType == model.SQLServer && len(out) < len(strings.TrimRight(q, " \t\r\n")) {
+		out += ";"
+	}
+	return out
 }
 
 // sqlParams turns JSON values into driver arguments: integers stay integers,

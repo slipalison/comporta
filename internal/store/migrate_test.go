@@ -161,3 +161,30 @@ func TestMigrateFromV2KeepsConnections(t *testing.T) {
 	got := conns[0]
 	failIf(t, got.DSN != "postgres://u:p@h/db" || got.Auth != model.AuthPassword || got.Entra != nil, "after migration: %+v", got)
 }
+
+// A volume at schema version 3 (Entra ID): migration 4 adds the masks
+// column, and existing connections read back with no masked columns.
+func TestMigrateFromV3AddsMasks(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "comporta.db")
+	raw, err := sql.Open("sqlite", path)
+	failIf(t, err != nil, "%v", err)
+	for i, m := range migrations[:3] {
+		failIf(t, apply(ctx, raw, i+1, m) != nil, "migration %d", i+1)
+	}
+	c := plainCipher(t)
+	enc, _ := c.Encrypt("postgres://u:p@h/db")
+	_, err = raw.ExecContext(ctx, `INSERT INTO connections (name, type, dsn_enc, created_at, updated_at) VALUES ('old', 'postgres', ?, 1, 1)`, enc)
+	failIf(t, err != nil, "%v", err)
+	_ = raw.Close()
+
+	st, err := Open(path, c)
+	failIf(t, err != nil, "%v", err)
+	defer func() { _ = st.Close() }()
+	m := st.Migration
+	failIf(t, m.From != 3 || m.To != SchemaVersion || SchemaVersion < 4 || m.Backup != path+".v3.bak", "migration: %+v", m)
+	conns, err := st.ListConnections(ctx)
+	failIf(t, err != nil || len(conns) != 1, "%+v %v", conns, err)
+	got := conns[0]
+	failIf(t, got.DSN != "postgres://u:p@h/db" || got.Masks == nil || len(got.Masks) != 0, "after migration: %+v", got)
+}

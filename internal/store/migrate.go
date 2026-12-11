@@ -60,6 +60,10 @@ var migrations = []string{
 	// included, or '' when the connection does not use it.
 	`ALTER TABLE connections ADD COLUMN auth TEXT NOT NULL DEFAULT '';
 	ALTER TABLE connections ADD COLUMN entra_enc TEXT NOT NULL DEFAULT '';`,
+
+	// 4: masked columns, as the JSON array of model.Mask. Plain text: column
+	// names are not secrets, and the admin UI lists them anyway.
+	`ALTER TABLE connections ADD COLUMN masks TEXT NOT NULL DEFAULT '[]';`,
 }
 
 // SchemaVersion is the version this build writes.

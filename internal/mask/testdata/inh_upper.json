@@ -1,0 +1,71 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Sort",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Startup Cost": 62.76,
+      "Total Cost": 64.49,
+      "Plan Rows": 693,
+      "Plan Width": 32,
+      "Output": ["(upper(users.name))"],
+      "Sort Key": ["(upper(users.name))"],
+      "Plans": [
+        {
+          "Node Type": "Result",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 0.00,
+          "Total Cost": 30.06,
+          "Plan Rows": 693,
+          "Plan Width": 32,
+          "Output": ["upper(users.name)"],
+          "Plans": [
+            {
+              "Node Type": "Append",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Startup Cost": 0.00,
+              "Total Cost": 21.39,
+              "Plan Rows": 693,
+              "Plan Width": 32,
+              "Subplans Removed": 0,
+              "Plans": [
+                {
+                  "Node Type": "Seq Scan",
+                  "Parent Relationship": "Member",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Relation Name": "users",
+                  "Schema": "public",
+                  "Alias": "users_1",
+                  "Startup Cost": 0.00,
+                  "Total Cost": 1.63,
+                  "Plan Rows": 63,
+                  "Plan Width": 32,
+                  "Output": ["users_1.name"]
+                },
+                {
+                  "Node Type": "Seq Scan",
+                  "Parent Relationship": "Member",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Relation Name": "users_old",
+                  "Schema": "public",
+                  "Alias": "users_2",
+                  "Startup Cost": 0.00,
+                  "Total Cost": 16.30,
+                  "Plan Rows": 630,
+                  "Plan Width": 32,
+                  "Output": ["users_2.name"]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

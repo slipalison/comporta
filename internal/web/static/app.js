@@ -38,6 +38,8 @@ const state = {
   statsTimer: null,
   formDirty: false,
   editing: null,
+  masks: [], // the form's protected columns, sorted
+  maskMissing: new Set(), // keys the picker found in no column, until the form closes
 };
 
 const OPS = [
@@ -269,6 +271,7 @@ function connCard(c) {
         <span class="badge badge-type">${icon("db")}${esc(info.label || c.type)}</span>
         <span class="badge ${risk.cls}">${icon(risk.icon)}${esc(risk.text)}</span>
         ${c.auth === "entra" ? `<span class="badge badge-auth">${icon("lock")}${esc(t("conn.entra"))}</span>` : ""}
+        ${maskBadge(c.masks)}
         ${c.enabled ? "" : `<span class="badge">${esc(t("conn.disabled"))}</span>`}
       </div>
       <p class="conn-desc${c.description ? "" : " is-missing"}">${esc(c.description || t("conn.noDescription"))}</p>
@@ -297,6 +300,19 @@ function connCard(c) {
       <button type="button" class="btn btn-sm btn-quiet-danger" data-act="delete" aria-label="${esc(t("conn.deleteAria", { name: c.name }))}">${icon("trash")}${esc(t("conn.delete"))}</button>
     </div>
   </li>`;
+}
+
+// maskBadge says how many columns of a connection the AI sees only as codes.
+// The list is in the tooltip and, for keyboards, touch and screen readers,
+// in visually hidden text. Nothing when there are none.
+const MASK_TITLE_MAX = 15;
+function maskBadge(masks) {
+  if (!masks?.length) return "";
+  const names = masks.map(maskLabel).sort(byLabel);
+  const rest = names.length - MASK_TITLE_MAX;
+  const shown = names.slice(0, MASK_TITLE_MAX);
+  if (rest > 0) shown.push(t("mask.more", { n: rest }));
+  return `<span class="badge badge-mask" title="${esc(t("mask.badgeTitle", { list: shown.join("\n") }))}">${icon("shield")}${esc(t("mask.badge", { n: masks.length }))}<span class="sr-only">${esc(t("mask.badgeList", { list: shown.join(", ") }))}</span></span>`;
 }
 
 // ----------------------------------------------------- connection filters
@@ -742,8 +758,108 @@ function onTypeChange() {
   for (const f of ["auth", "entra.username"]) setFieldError(f, "");
   updateAuthUI();
   $("#db-field").hidden = type !== "mongodb";
+  setFieldError("masks", "");
+  updateMaskUI();
   clearTest();
 }
+
+// --------------------------------------------- protected columns (form)
+// The AI sees the values of these columns only as stable codes (masked:…).
+// The fieldset shows for the types the server says can do it
+// (meta.db_types[type].mask); this release knows two ways.
+const MASK_MODES = new Set(["origin", "strict"]);
+// More chips than this fold behind "+N more": a few lines at any width.
+const narrow = matchMedia("(max-width: 720px)");
+const maskChipsShown = () => (narrow.matches ? 4 : 8);
+const maskField = $("#mask-field");
+const maskChips = $("#mask-chips");
+const maskMore = $("#mask-more");
+const maskChoose = $("#mask-choose");
+// The "+N more" toggle: aria-expanded is the one place its state lives.
+const maskOpen = () => maskMore.getAttribute("aria-expanded") === "true";
+const setMaskOpen = (open) => maskMore.setAttribute("aria-expanded", String(open));
+
+function maskMode(type) {
+  const mode = state.meta.db_types[type]?.mask;
+  return MASK_MODES.has(mode) ? mode : "";
+}
+const maskLabel = (m) => `${m.object}.${m.field}`;
+// maskKey tells two columns apart the way the server does: any case.
+const maskKey = (m) => `${m.object}\u0000${m.field}`.toLowerCase();
+const byLabel = (a, b) => a.localeCompare(b, locale(), { numeric: true });
+const byMaskLabel = (a, b) => byLabel(maskLabel(a), maskLabel(b));
+const plainMask = ({ object, field }) => ({ object, field });
+
+// setMasks keeps one of each column, sorted, so a long list reads in order.
+function setMasks(list) {
+  const seen = new Map();
+  for (const m of list) seen.set(maskKey(m), plainMask(m));
+  state.masks = [...seen.values()].sort(byMaskLabel);
+}
+
+// missingNote marks a column the database does not have: an icon, and the
+// words for screen readers (the title carries them for the mouse).
+const missingNote = () => `<span class="mask-missing">${icon("alert")}<span class="sr-only">${esc(t("mask.missing"))}</span></span>`;
+
+function maskChip(m, i) {
+  const name = maskLabel(m);
+  const missing = state.maskMissing.has(maskKey(m));
+  const title = missing ? `${name}: ${t("mask.missing")}` : name;
+  return `<li class="chip mask-chip" title="${esc(title)}"><span class="mask-name"><span class="mask-obj">${esc(m.object)}.</span><span>${esc(m.field)}</span></span>${missing ? missingNote() : ""}<button type="button" class="mask-x" data-i="${i}" aria-label="${esc(t("mask.remove", { col: name }))}" title="${esc(t("mask.remove", { col: name }))}">${icon("close")}</button></li>`;
+}
+
+function renderMasks() {
+  const n = state.masks.length;
+  const shown = maskChipsShown();
+  const rest = n - shown;
+  if (rest <= 0) setMaskOpen(false);
+  const open = maskOpen();
+  maskChips.innerHTML = (open ? state.masks : state.masks.slice(0, shown)).map((m, i) => maskChip(m, i)).join("");
+  maskChips.hidden = n === 0;
+  maskMore.hidden = rest <= 0;
+  maskMore.textContent = open ? t("mask.less") : t("mask.more", { n: rest });
+  if (open || rest <= 0) maskMore.removeAttribute("aria-label");
+  else maskMore.setAttribute("aria-label", t("mask.moreAria", { n: rest }));
+  $("span", maskChoose).textContent = t(n ? "mask.edit" : "mask.protect");
+  renderMaskHelp(n);
+}
+
+// renderMaskHelp: while nothing is protected the section is one line, an
+// invitation and the button; what the AI gets is said once there is a chip.
+function renderMaskHelp(n) {
+  const mode = maskMode($("#c-type").value);
+  const help = $("#mask-help");
+  // Markup from i18n.js only: the sentence shows what a code looks like.
+  const sentence = mode === "strict" ? "mask.strict" : "mask.origin";
+  help.innerHTML = mode && n ? t(sentence) : "";
+  help.hidden = !n;
+  $("#mask-none").hidden = n > 0;
+  maskField.setAttribute("aria-describedby", n ? "mask-help" : "mask-none");
+}
+
+function updateMaskUI() {
+  maskField.hidden = !maskMode($("#c-type").value);
+  renderMasks();
+}
+
+// Removing a chip moves focus to the next one, or the one before, or the
+// button, so the keyboard never lands on nothing.
+maskChips.addEventListener("click", (e) => {
+  const x = e.target.closest(".mask-x");
+  if (!x) return;
+  const i = Number(x.dataset.i);
+  state.masks.splice(i, 1);
+  state.formDirty = true;
+  setFieldError("masks", "");
+  renderMasks();
+  const xs = $$(".mask-x", maskChips);
+  (xs[i] || xs[i - 1] || maskChoose).focus();
+});
+maskMore.addEventListener("click", () => {
+  setMaskOpen(!maskOpen());
+  renderMasks();
+});
+maskChoose.addEventListener("click", () => openPicker());
 
 // FIELDS maps the API's field names (fieldError.Field) to the control that
 // shows the error. The Entra secret is the input or the PEM box, whichever is
@@ -756,6 +872,7 @@ const FIELDS = {
   "entra.credential": () => [credValue() === "certificate" ? "c-entra-cred-cert" : "c-entra-cred-secret", "c-entra-cred-err"],
   "entra.secret": () => (credValue() === "certificate" ? "c-entra-cert" : "c-entra-secret"),
   "entra.username": () => "c-entra-user",
+  masks: () => ["mask-choose", "c-masks-err"],
 };
 
 function setFieldError(name, message) {
@@ -827,6 +944,9 @@ function openForm(c) {
   $("#c-timeout").value = c?.timeout_sec || 30;
   for (const op of OPS) $(`#c-${op.key}`).checked = !!c?.[op.field];
   $("#c-enabled").checked = c ? c.enabled : true;
+  setMasks(c?.masks || []);
+  state.maskMissing = new Set();
+  setMaskOpen(false);
   onTypeChange();
   state.formDirty = false;
   dlg.showModal();
@@ -843,7 +963,18 @@ function formBody() {
     allow_delete: $("#c-delete").checked, allow_ddl: $("#c-ddl").checked,
     max_rows: Number($("#c-rows").value), timeout_sec: Number($("#c-timeout").value),
     auth, ...(auth ? { entra: entraBody(type) } : {}),
+    // Sent even for a type that cannot mask: the server then refuses a
+    // non-empty list, rather than the form dropping it without a word.
+    masks: state.masks.map(plainMask),
   };
+}
+
+// testBody is what POST /api/test and POST /api/columns take: the saved
+// connection's id when editing (its secrets stay on the server), plus what
+// the form holds now.
+function testBody() {
+  const b = formBody();
+  return { id: state.editing?.id || 0, type: b.type, dsn: b.dsn, database: b.database, auth: b.auth, ...(b.entra ? { entra: b.entra } : {}) };
 }
 
 function validateName({ quiet = false } = {}) {
@@ -927,7 +1058,7 @@ for (const op of OPS.filter((o) => o.risky)) {
 
 $("#test-btn").addEventListener("click", async () => {
   const r = $("#test-result");
-  const b = formBody();
+  const b = testBody();
   clearTest();
   const entraOk = validateEntra();
   if (!b.dsn && !state.editing) setFieldError("dsn", t("valid.dsnTest"));
@@ -938,7 +1069,7 @@ $("#test-btn").addEventListener("click", async () => {
   r.className = "test-result";
   r.innerHTML = `<span class="spinner" aria-hidden="true"></span>${esc(t("form.testing"))}`;
   try {
-    const res = await api("POST", "api/test", { id: state.editing?.id || 0, type: b.type, dsn: b.dsn, database: b.database, auth: b.auth, ...(b.entra ? { entra: b.entra } : {}) });
+    const res = await api("POST", "api/test", b);
     if (!res.ok) throw testError(res);
     r.className = "test-result is-ok";
     showMessage(r, "ok", t("form.testOk", { ms: fmtDuration(res.ms) }));
@@ -979,6 +1110,7 @@ form.addEventListener("submit", async (e) => {
     await loadConnections();
     void loadStats();
   } catch (err) {
+    nameMaskInError(err, body.masks);
     if (err.field && setFieldError(err.field, err.localized)) {
       focusFirstError();
     } else {
@@ -992,6 +1124,14 @@ form.addEventListener("submit", async (e) => {
     save.disabled = false;
   }
 });
+
+// nameMaskInError gives srv.mask_invalid the column it is about: the server
+// sends only its position in the list.
+function nameMaskInError(err, masks) {
+  if (err.code !== "mask_invalid") return;
+  const i = Number(err.params?.index);
+  err.params = { ...err.params, column: masks[i] ? maskLabel(masks[i]) : `#${i + 1}` };
+}
 
 async function closeForm() {
   if (state.formDirty) {
@@ -1011,10 +1151,299 @@ function clearSecrets() {
 }
 
 for (const b of $$("[data-close]", dlg)) b.addEventListener("click", closeForm);
-dlg.addEventListener("close", clearSecrets);
+dlg.addEventListener("close", () => {
+  clearSecrets();
+  state.masks = [];
+  state.maskMissing = new Set();
+});
 dlg.addEventListener("cancel", (e) => {
   e.preventDefault();
   void closeForm();
+});
+
+// ----------------------------------------------------------- column picker
+// A dialog over the form: one search across every table (POST /api/columns,
+// the test's body plus q), the suggested columns first, and a box to add a
+// column by name when the database does not answer or does not list it.
+// What is ticked here reaches the form only with "Use N columns".
+const pickDlg = $("#dlg-mask");
+const pickQ = $("#pick-q");
+const pickStatus = $("#pick-status");
+const pickResults = $("#pick-results");
+const pickManual = $("#pick-manual");
+const pickManualField = $("#pick-manual-field");
+const PICK_WAIT_MS = 250;
+const MASK_PART_MAX = 200; // the server's limit for object and field
+
+// pick is the picker's state while it is open: the chosen columns by key (in
+// the order chosen), the last answer, a problem to show instead, and the rows
+// drawn, which the checkboxes point at by index.
+// missing holds the keys of chosen columns the database last said it lacks.
+const pick = { sel: new Map(), res: null, problem: null, rows: [], seq: 0, timer: 0, first: true, missing: new Set() };
+
+function openPicker() {
+  resetPicker();
+  pick.sel = new Map(state.masks.map((m) => [maskKey(m), m]));
+  updatePickUse();
+  pickDlg.showModal();
+  pickQ.focus();
+  void searchColumns();
+}
+
+// resetPicker forgets everything the picker held; an answer still on its
+// way is dropped when it arrives.
+function resetPicker() {
+  clearTimeout(pick.timer);
+  pick.seq++;
+  Object.assign(pick, { sel: new Map(), res: null, problem: null, rows: [], first: true, missing: new Set() });
+  pickQ.value = "";
+  pickManual.value = "";
+  setManualError("");
+  pickResults.replaceChildren();
+  pickResults.after(pickManualField);
+  pickResults.removeAttribute("aria-busy");
+  setPickStatus("");
+  setSearchShown(true);
+  pickDlg.classList.remove("has-list");
+}
+
+// setPickStatus shows a count or a note, or an error: an alert, with the
+// database's own message on a second, smaller line.
+function setPickStatus(text, { error = false, detail = "" } = {}) {
+  pickStatus.classList.toggle("is-error", error);
+  if (error) pickStatus.setAttribute("role", "alert");
+  else pickStatus.removeAttribute("role");
+  if (!error) {
+    pickStatus.textContent = text;
+    return;
+  }
+  const line = document.createElement("span");
+  showMessage(line, "error", text);
+  pickStatus.replaceChildren(line);
+  if (!detail) return;
+  const small = document.createElement("small");
+  small.className = "pick-detail";
+  small.textContent = detail;
+  pickStatus.append(small);
+}
+
+// The primary button says what it does: apply the choice, or just close
+// when there is nothing to apply.
+function updatePickUse() {
+  const n = pick.sel.size;
+  const same = n === state.masks.length && state.masks.every((m) => pick.sel.has(maskKey(m)));
+  $("#pick-use").textContent = n === 0 && same ? t("common.close") : t("pick.apply", { n });
+}
+
+// Without a connection string there is nothing to search: adding by name
+// is the way, so the search box steps aside.
+function setSearchShown(shown) {
+  pickQ.closest(".input-icon").hidden = !shown;
+  $('label[for="pick-q"]').hidden = !shown;
+}
+
+// columnsProblem is what to say instead of the list, or null.
+function columnsProblem(res) {
+  if (!res.ok) return { text: t("pick.failed"), detail: testError(res).localized, error: true };
+  return res.supported === false ? { text: t("pick.unsupported") } : null;
+}
+
+async function searchColumns() {
+  clearTimeout(pick.timer);
+  const seq = ++pick.seq;
+  // Nothing to connect to yet: a note, not an error.
+  if (!state.editing && !$("#c-dsn").value.trim()) {
+    setSearchShown(false);
+    showColumns(null, { text: t("pick.needDsn") });
+    return pickManual.focus();
+  }
+  pickResults.setAttribute("aria-busy", "true");
+  if (!pick.res && !pick.problem) pickStatus.innerHTML = `<span class="spinner" aria-hidden="true"></span>${esc(t("pick.searching"))}`;
+  let res = null;
+  let problem;
+  try {
+    // The chosen columns go along: the answer says which match no column.
+    res = await api("POST", "api/columns", { ...testBody(), q: pickQ.value.trim(), masks: [...pick.sel.values()] });
+    problem = columnsProblem(res);
+  } catch (err) {
+    problem = { text: t("pick.failed"), detail: err.localized, error: true };
+  }
+  // A newer search, or closing the picker, makes this answer stale.
+  if (seq !== pick.seq) return;
+  pickResults.removeAttribute("aria-busy");
+  showColumns(problem ? null : res, problem);
+  // The database did not answer the first search: adding by name is next.
+  if (problem?.error && pick.first) pickManual.focus();
+  pick.first = false;
+}
+
+function showColumns(res, problem) {
+  pick.res = res;
+  pick.problem = problem;
+  // No "missing" in the answer means the server could not tell: mark none.
+  if (res) pick.missing = new Set((res.missing || []).map(maskKey));
+  renderPick();
+}
+
+function pickStatusText() {
+  const n = pick.res?.columns?.length || 0;
+  if (!pick.res) return "";
+  if (n === 0) return t("pick.empty");
+  return t(pick.res.truncated ? "pick.truncated" : "pick.count", { n });
+}
+
+function pickRow(c) {
+  const i = pick.rows.push(c) - 1;
+  const type = c.type ? `<small class="pick-type">${esc(c.type)}</small>` : "";
+  return `<li><label class="pick-row" title="${esc(maskLabel(c))}"><input type="checkbox" data-i="${i}"${pick.sel.has(maskKey(c)) ? " checked" : ""}>
+    <span class="pick-name"><b>${esc(c.field)}</b> <span class="muted">${esc(c.object)}</span></span>${type}${pickMissing(c)}</label></li>`;
+}
+
+// pickMissing tells, inside the row (so in its accessible name too), that
+// the database has no such column.
+function pickMissing(c) {
+  if (!pick.missing.has(maskKey(c))) return "";
+  return `<small class="pick-missing">${icon("alert")}${esc(t("mask.missing"))}</small>`;
+}
+
+function pickGroup(title, list, all = "") {
+  if (!list.length) return "";
+  return `<fieldset class="pick-group"><legend>${esc(title)}</legend>${all}<ul class="pick-list">${list.map((c) => pickRow(c)).join("")}</ul></fieldset>`;
+}
+
+// renderPick draws the answer: first the chosen columns it does not hold
+// (saved, added by name or ticked in an earlier search) that match the
+// search, then the suggested ones, then the rest.
+function renderPick() {
+  const cols = pick.res?.columns || [];
+  const listed = new Set(cols.map(maskKey));
+  const q = fold(pickQ.value.trim());
+  const chosen = [...pick.sel.values()].filter((m) => !listed.has(maskKey(m)) && fold(maskLabel(m)).includes(q)).sort(byMaskLabel);
+  const suggested = cols.filter((c) => c.suggested);
+  const others = cols.filter((c) => !c.suggested);
+  const all = `<button type="button" class="btn btn-ghost btn-sm pick-all" data-pick-all aria-label="${esc(t("pick.selectSuggestedAria", { n: suggested.length }))}">${esc(t("pick.selectSuggested"))}</button>`;
+  pick.rows = [];
+  pickResults.innerHTML = pickGroup(t("pick.chosen"), chosen)
+    + pickGroup(t("pick.suggested"), suggested, all)
+    + pickGroup(suggested.length ? t("pick.other") : t("pick.columns"), others);
+  // A full height only once there is a list, so it does not jump while
+  // searching; a note or an error alone keeps the picker short.
+  pickDlg.classList.toggle("has-list", !!pick.res || pick.rows.length > 0);
+  // With no list from the database, adding by name comes first, right under
+  // the message, in the reading and tab order too.
+  if (pick.problem) pickResults.before(pickManualField);
+  else pickResults.after(pickManualField);
+  if (pick.problem) setPickStatus(pick.problem.text, pick.problem);
+  else setPickStatus(pickStatusText());
+}
+
+function choose(c, on) {
+  if (on) pick.sel.set(maskKey(c), plainMask(c));
+  else pick.sel.delete(maskKey(c));
+}
+
+pickResults.addEventListener("change", (e) => {
+  const c = pick.rows[Number(e.target.dataset.i)];
+  if (!c) return;
+  choose(c, e.target.checked);
+  updatePickUse();
+});
+
+pickResults.addEventListener("click", (e) => {
+  const button = e.target.closest("[data-pick-all]");
+  if (!button) return;
+  const boxes = $$('input[type="checkbox"]', button.closest(".pick-group"));
+  for (const box of boxes) {
+    box.checked = true;
+    choose(pick.rows[Number(box.dataset.i)], true);
+  }
+  updatePickUse();
+  setPickStatus(t("pick.selectedAll", { n: boxes.length }));
+});
+
+pickQ.addEventListener("input", () => {
+  clearTimeout(pick.timer);
+  pick.timer = setTimeout(searchColumns, PICK_WAIT_MS);
+});
+// Enter searches now; it must not take the picker's submit ("Use").
+pickQ.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter") return;
+  e.preventDefault();
+  void searchColumns();
+});
+
+// parseManual reads "table.column" or "schema.table.column": the object is
+// everything before the last dot. null when it is not one of those.
+function parseManual(text) {
+  const v = text.trim();
+  const cut = v.lastIndexOf(".");
+  const object = v.slice(0, cut).trim();
+  const field = v.slice(cut + 1).trim();
+  const parts = object.split(".");
+  if (cut < 0 || !field || parts.length > 2 || parts.some((p) => !p.trim())) return null;
+  if (object.length > MASK_PART_MAX || field.length > MASK_PART_MAX) return null;
+  // [...v] walks code points, so astral characters come whole (never control).
+  const control = [...v].some((ch) => ch.codePointAt(0) < 32 || ch.codePointAt(0) === 127);
+  return control ? null : { object, field };
+}
+
+function setManualError(message) {
+  const box = $("#pick-manual-err");
+  box.textContent = message;
+  box.hidden = !message;
+  if (!message) return pickManual.removeAttribute("aria-invalid");
+  pickManual.setAttribute("aria-invalid", "true");
+  box.scrollIntoView({ block: "nearest" });
+}
+
+// addManual adds the typed column; false when it is not a valid name.
+function addManual() {
+  const m = parseManual(pickManual.value);
+  if (!m) {
+    setManualError(t("pick.manualInvalid"));
+    pickManual.focus();
+    return false;
+  }
+  setManualError("");
+  choose(m, true);
+  pickManual.value = "";
+  renderPick();
+  updatePickUse();
+  setPickStatus(t("pick.added", { col: maskLabel(m) }));
+  return true;
+}
+
+$("#pick-add").addEventListener("click", () => {
+  addManual();
+  pickManual.focus();
+});
+pickManual.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter") return;
+  e.preventDefault();
+  addManual();
+});
+pickManual.addEventListener("input", () => setManualError(""));
+
+// "Use N columns" hands the choice to the form; a name still in the box
+// counts, so typing it and pressing Use is enough.
+$("#pick-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (pickManual.value.trim() && !addManual()) return;
+  const before = state.masks.map(maskKey).join("\n");
+  setMasks([...pick.sel.values()]);
+  state.maskMissing = new Set([...pick.missing].filter((k) => pick.sel.has(k)));
+  if (state.masks.map(maskKey).join("\n") !== before) {
+    state.formDirty = true;
+    setFieldError("masks", "");
+  }
+  pickDlg.close();
+  renderMasks();
+});
+
+for (const b of $$("[data-close]", pickDlg)) b.addEventListener("click", () => pickDlg.close());
+pickDlg.addEventListener("close", () => {
+  resetPicker();
+  maskChoose.focus();
 });
 
 // ------------------------------------------------------------------- audit
@@ -1241,6 +1670,7 @@ function renderTexts() {
   applyStatic();
   setTitle();
   updateAuthUI();
+  updateMaskUI();
   if (state.meta.retention_days) $("#retention").textContent = t("audit.retention", { days: state.meta.retention_days });
   renderPulse();
   renderClients();
