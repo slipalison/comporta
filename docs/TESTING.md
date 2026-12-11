@@ -85,6 +85,19 @@ known gap are skipped; `COMPORTA_QA_RUN_GAPS=1` runs them, and
 `COMPORTA_QA_VERBOSE=1` logs every response. The scanner-level counterpart,
 without a database, is `internal/mask/qa_dialect_test.go`.
 
+## Coverage, as CI measures it
+
+The Sonar job of CI runs [`live-coverage.sh`](live-coverage.sh): `go test ./...` with
+a throwaway PostgreSQL in Docker (127.0.0.1 only, removed on exit), so the
+live PostgreSQL tests of protected columns count. The masking engine reads
+each result column's origin from the server, and without one most of it
+would go unmeasured. Run it the same way to get `coverage.out`:
+
+```bash
+docs/live-coverage.sh
+go tool cover -func=coverage.out | tail -1
+```
+
 ## Microsoft Entra ID, live
 
 There is no Azure tenant in these tests. The Entra side is `internal/entramock`, a local TLS stand-in for the endpoints MSAL calls (`login.microsoftonline.com`): it checks the client credentials grant (tenant, client id, scope, secret or signed certificate assertion), answers with Entra's `AADSTS` errors, and issues whatever token the test chooses. Real servers in Docker accept that token as the password, over TLS with certificates signed by a throwaway CA that the client verifies.

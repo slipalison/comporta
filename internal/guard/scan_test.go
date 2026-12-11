@@ -285,3 +285,23 @@ func TestScanEscapedNames(t *testing.T) {
 		}
 	}
 }
+
+// Numeric escapes decode to what PostgreSQL stores: an octal escape above
+// \377 keeps its low byte (E'\543pf' = 'cpf', checked on PostgreSQL 17),
+// and a code point out of range or a surrogate becomes U+FFFD.
+func TestUnbackslashNumeric(t *testing.T) {
+	pg := lexer{db: model.Postgres}
+	for in, want := range map[string]string{
+		`\x63pf`: "cpf", `\x4Apf`: "Jpf", `\143pf`: "cpf", `\543pf`: "cpf",
+		`cpf`: "cpf", `\U00000063pf`: "cpf", `\UFFFFFFFF`: "�", `\uD800`: "�",
+		`\x`: "x", `\u12`: "u12",
+	} {
+		if got := pg.unbackslash(in); got != want {
+			t.Errorf("%s: got %q, want %q", in, got, want)
+		}
+	}
+	ch := lexer{db: model.ClickHouse}
+	if got := ch.unbackslash(`cp\x66`); got != "cpf" {
+		t.Errorf("ClickHouse: got %q", got)
+	}
+}

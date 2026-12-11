@@ -50,7 +50,10 @@ jobs:
       sonar_projeto: slipalison_comporta
       sonar_linguagem: go
       sonar_versao_linguagem: "1.27"
-      sonar_comando_testes: "go test ./... -coverpkg=./... -coverprofile=coverage.out"
+      # Com um PostgreSQL descartavel em Docker: o motor das colunas
+      # protegidas le a origem das colunas no servidor, e sem ele a maior
+      # parte desse codigo ficaria sem medir (docs/live-coverage.sh).
+      sonar_comando_testes: "bash docs/live-coverage.sh"
       sonar_parametros: |
         sonar.sources=.
         sonar.exclusions=**/*_test.go

@@ -12,8 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/slipalison/comporta/internal/model"
 )
@@ -483,8 +483,9 @@ var simpleEscapes = map[model.DBType]map[byte]byte{
 // escapeForm is a numeric escape: an optional lead letter, then min to max
 // digits in base.
 type escapeForm struct {
-	lead           byte
-	base, min, max int
+	lead     byte
+	base     uint32
+	min, max int
 }
 
 var numericEscapes = map[model.DBType][]escapeForm{
@@ -519,19 +520,33 @@ func (f escapeForm) decode(s string, b *strings.Builder) int {
 	if end-start < f.min {
 		return 0
 	}
-	v, err := strconv.ParseUint(s[start:end], f.base, 32)
-	switch {
-	case err != nil:
-		return 0
-	case f.lead == 'u' || f.lead == 'U':
-		b.WriteRune(rune(v)) // #nosec G115 -- at most 8 hex digits; invalid runes become U+FFFD
-	default:
-		b.WriteByte(byte(v)) // #nosec G115 -- at most two hex or three octal digits
+	var v uint32 // at most eight hex digits: they fit
+	for _, c := range []byte(s[start:end]) {
+		v = v*f.base + digitValue(c)
 	}
+	if f.lead == 'u' || f.lead == 'U' {
+		r := unicode.ReplacementChar // what WriteRune writes for any value out of range
+		if v <= unicode.MaxRune {
+			r = rune(v) // #nosec G115 -- v <= unicode.MaxRune
+		}
+		b.WriteRune(r)
+		return end
+	}
+	// At most two hex or three octal digits. An octal escape above \377
+	// keeps its low byte, as PostgreSQL's lexer does.
+	b.WriteByte(byte(v)) // #nosec G115 -- the low byte, on purpose
 	return end
 }
 
-func digitIn(c byte, base int) bool {
+// digitValue is the value of a digit digitIn accepted.
+func digitValue(c byte) uint32 {
+	if c <= '9' {
+		return uint32(c - '0')
+	}
+	return uint32((c|0x20)-'a') + 10
+}
+
+func digitIn(c byte, base uint32) bool {
 	switch {
 	case c >= '0' && c <= '7':
 		return true
